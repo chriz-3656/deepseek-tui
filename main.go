@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -130,6 +132,12 @@ type exportSessionMsg struct {
 	err       error
 }
 
+type browserAuthEventMsg struct {
+	session  *browserAuthSession
+	captured bool
+	closed   bool
+}
+
 type model struct {
 	token      string
 	client     *APIClient
@@ -141,8 +149,12 @@ type model struct {
 	authInput textinput.Model
 	spinner   spinner.Model
 
-	authMode  bool
-	authError string
+	authMode       bool
+	authError      string
+	authMethod     string
+	authConfigPath string
+	authSession    *browserAuthSession
+	authLocalURL   string
 
 	messages  []chatMessage
 	sessionID string
@@ -198,6 +210,8 @@ func newModel(token string) *model {
 	m := &model{
 		token:           token,
 		configPath:      tokenPath(),
+		authMethod:      loadAuthMethod(),
+		authConfigPath:  authMethodPath(),
 		events:          make(chan streamEvent, 1024),
 		viewport:        viewport.New(0, 0),
 		input:           input,
@@ -209,6 +223,7 @@ func newModel(token string) *model {
 		thinkingEnabled: true,
 		searchEnabled:   true,
 	}
+	m.configureAuthInput()
 	if token != "" {
 		m.client = NewAPIClient(token)
 	} else {
@@ -236,7 +251,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.viewport.Width = max(10, msg.Width-2)
 		m.viewport.Height = max(3, msg.Height-4)
 		m.input.Width = max(10, msg.Width-4)
-		m.authInput.Width = max(20, min(64, msg.Width-16))
+		m.updateAuthInputWidth()
 		if m.authMode {
 			return m, nil
 		}
@@ -252,6 +267,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "ctrl+c":
+			m.closeAuthSession()
 			return m, tea.Quit
 		case "esc":
 			if m.streaming && m.cancelStream != nil {
@@ -382,6 +398,32 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case browserAuthEventMsg:
+		if m.authSession == nil || msg.session != m.authSession {
+			return m, nil
+		}
+		if msg.captured {
+			m.status = "login confirmed — enter security code"
+			m.statusLevel = statusWorking
+			m.authError = ""
+			m.configureAuthInput()
+			return m, waitForBrowserAuthDone(msg.session)
+		}
+		if msg.closed {
+			hasToken := msg.session.HasToken()
+			m.closeAuthSession()
+			m.configureAuthInput()
+			if hasToken {
+				m.authError = "browser login session expired — press enter to retry"
+			} else {
+				m.authError = "browser closed before sign-in completed — press enter to retry"
+			}
+			m.status = "browser login ended"
+			m.statusLevel = statusIdle
+			return m, nil
+		}
+		return m, nil
+
 	case streamEvent:
 		m.handleStreamEvent(msg)
 		if m.streaming {
@@ -452,23 +494,112 @@ func (m *model) headerView(status string, showSpinner bool) string {
 }
 
 func (m *model) authView() string {
-	panelWidth := max(16, min(66, m.width-8))
-	m.authInput.Width = max(10, panelWidth-8)
+	panelWidth := m.authPanelWidth()
 
-	echoHint := "ctrl+r reveal token"
-	if m.authInput.EchoMode == textinput.EchoNormal {
-		echoHint = "ctrl+r hide token"
+	activeTabStyle := lipgloss.NewStyle().Bold(true).Foreground(accentColor).Underline(true)
+	renderTab := func(method, label string) string {
+		if m.authMethod == method {
+			return activeTabStyle.Render(label)
+		}
+		return helpStyle.Render(label)
 	}
+	selector := renderTab(authMethodPaste, "[ Paste Token ]") + "  " +
+		renderTab(authMethodBrowser, "[ Browser Login ]") + "  " +
+		renderTab(authMethodSSO, "[ Google / SSO ]")
 
 	lines := []string{
 		titleStyle.Render("Connect to DeepSeek"),
+		selector,
 		"",
-		helpStyle.Render("Paste your web client token below."),
-		helpStyle.Render("DevTools → Application → Local Storage → userToken."),
-		"",
-		lipgloss.NewStyle().Foreground(accentColor).Render("› ") + m.authInput.View(),
-		helpStyle.Render(echoHint),
 	}
+
+	var helpText string
+	switch m.authMethod {
+	case authMethodBrowser:
+		if m.authSession == nil {
+			lines = append(lines,
+				helpStyle.Render("Sign in to DeepSeek in your browser — no token copying needed."),
+				helpStyle.Render("Runs locally on your machine."),
+				"",
+				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+				helpStyle.Render("press enter to open browser (or paste token directly)"),
+			)
+			helpText = "enter open browser · tab switch method · esc/ctrl+c quit"
+		} else {
+			echoHint := "ctrl+r hide input"
+			if m.authInput.EchoMode == textinput.EchoPassword {
+				echoHint = "ctrl+r reveal input"
+			}
+			if m.authSession.HasToken() {
+				lines = append(lines,
+					readyStyle.Render("Login confirmed — paste the security code from your browser."),
+					helpStyle.Render("Enter the DS-XXXX-XXXX-XXXX code shown on the browser page."),
+				)
+				helpText = "enter verify code · tab switch method · ctrl+r show/hide · esc cancel · ctrl+c quit"
+			} else {
+				lines = append(lines,
+					readyStyle.Render("Browser open — sign in at chat.deepseek.com"),
+					helpStyle.Render("Once signed in, your browser will redirect automatically to a"),
+					helpStyle.Render("local confirmation page with a one-time security code."),
+				)
+				helpText = "enter submit code · tab switch method · ctrl+r show/hide · esc cancel · ctrl+c quit"
+			}
+			lines = append(lines,
+				"",
+				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+				helpStyle.Render(echoHint+" · esc cancel"),
+			)
+		}
+	case authMethodSSO:
+		if m.authSession == nil {
+			lines = append(lines,
+				helpStyle.Render("Opens your regular browser with zero debugging flags so Google /"),
+				helpStyle.Render("Apple SSO works normally. Uses companion extension or bookmarklet."),
+				"",
+				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+				helpStyle.Render("press enter to open browser (or paste token directly)"),
+			)
+			helpText = "enter open browser · tab switch method · esc/ctrl+c quit"
+		} else {
+			echoHint := "ctrl+r hide input"
+			if m.authInput.EchoMode == textinput.EchoPassword {
+				echoHint = "ctrl+r reveal input"
+			}
+			if m.authSession.HasToken() {
+				lines = append(lines,
+					readyStyle.Render("Login confirmed — paste the security code from your browser."),
+					helpStyle.Render("Enter the DS-XXXX-XXXX-XXXX code shown on the browser page."),
+				)
+				helpText = "enter verify code · tab switch method · ctrl+r show/hide · esc cancel · ctrl+c quit"
+			} else {
+				lines = append(lines,
+					readyStyle.Render("Local SSO page: ")+m.authLocalURL,
+					helpStyle.Render("Sign in at chat.deepseek.com (Google/SSO OK). Companion extension"),
+					helpStyle.Render("auto-redirects, or use the bookmarklet / paste form on that page."),
+				)
+				helpText = "enter submit code · tab switch method · ctrl+o reopen · esc cancel · ctrl+c quit"
+			}
+			lines = append(lines,
+				"",
+				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+				helpStyle.Render(echoHint+" · ctrl+o reopen browser · esc cancel"),
+			)
+		}
+	default:
+		echoHint := "ctrl+r reveal token"
+		if m.authInput.EchoMode == textinput.EchoNormal {
+			echoHint = "ctrl+r hide token"
+		}
+		lines = append(lines,
+			helpStyle.Render("Paste your web client token below."),
+			helpStyle.Render("DevTools → Application → Local Storage → userToken."),
+			"",
+			lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+			helpStyle.Render(echoHint),
+		)
+		helpText = "enter save & start · tab switch method · ctrl+r show/hide · paste ctrl+v · ctrl+c quit"
+	}
+
 	if m.authError != "" {
 		lines = append(lines, "", errorStyle.Render(m.authError))
 	}
@@ -482,7 +613,7 @@ func (m *model) authView() string {
 
 	bodyHeight := max(5, m.height-4)
 	body := lipgloss.Place(m.width, bodyHeight, lipgloss.Center, lipgloss.Center, box)
-	help := helpStyle.Render("enter save & start · ctrl+r show/hide · paste ctrl+v · ctrl+c quit")
+	help := helpStyle.Render(helpText)
 
 	return lipgloss.JoinVertical(lipgloss.Left, m.headerView(m.status, false), body, help)
 }
@@ -1186,12 +1317,180 @@ func historyParentID(history *ChatHistory) *int64 {
 	return nil
 }
 
-// beginAuth switches the TUI into token entry, used on first run and ctrl+t.
-func (m *model) beginAuth() {
-	m.authMode = true
+func waitForBrowserAuth(s *browserAuthSession) tea.Cmd {
+	if s == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		select {
+		case <-s.Captured():
+			return browserAuthEventMsg{session: s, captured: true}
+		case <-s.Done():
+			return browserAuthEventMsg{session: s, closed: true}
+		}
+	}
+}
+
+func waitForBrowserAuthDone(s *browserAuthSession) tea.Cmd {
+	if s == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		<-s.Done()
+		return browserAuthEventMsg{session: s, closed: true}
+	}
+}
+
+func (m *model) authPanelWidth() int {
+	return max(16, min(66, m.width-8))
+}
+
+func (m *model) updateAuthInputWidth() {
+	if m.width <= 0 {
+		return
+	}
+	m.authInput.Width = max(10, m.authPanelWidth()-8)
+}
+
+func (m *model) configureAuthInput() {
+	isBrowserLike := m.authMethod == authMethodBrowser || m.authMethod == authMethodSSO
+	if isBrowserLike && m.authSession != nil {
+		if m.authSession.HasToken() {
+			m.authInput.Placeholder = "paste security code (DS-XXXX-XXXX-XXXX)…"
+		} else {
+			m.authInput.Placeholder = "waiting for browser sign-in (or paste code/token)…"
+		}
+		m.authInput.EchoMode = textinput.EchoNormal
+		m.updateAuthInputWidth()
+		return
+	}
+	if isBrowserLike {
+		m.authInput.Placeholder = "press enter to open browser (or paste token)…"
+		m.authInput.EchoMode = textinput.EchoPassword
+		m.updateAuthInputWidth()
+		return
+	}
+	m.authInput.Placeholder = "paste your userToken…"
+	m.authInput.EchoMode = textinput.EchoPassword
+	m.updateAuthInputWidth()
+}
+
+func (m *model) closeAuthSession() {
+	if m.authSession != nil {
+		m.authSession.Close()
+		m.authSession = nil
+	}
+	m.authLocalURL = ""
+}
+
+func (m *model) setAuthMethod(method string) {
+	normalized := normalizeAuthMethod(method)
+	if normalized == "" || normalized == m.authMethod {
+		return
+	}
+	m.closeAuthSession()
+	m.authMethod = normalized
+	m.authError = ""
+	m.configureAuthInput()
+	if m.authConfigPath != "" {
+		_ = saveAuthMethodAt(m.authConfigPath, normalized)
+	} else {
+		_ = saveAuthMethod(normalized)
+	}
+}
+
+var authMethodOrder = []string{authMethodPaste, authMethodBrowser, authMethodSSO}
+
+func (m *model) stepAuthMethod(delta int, wrap bool) {
+	idx := 0
+	for i, method := range authMethodOrder {
+		if m.authMethod == method {
+			idx = i
+			break
+		}
+	}
+	next := idx + delta
+	if wrap {
+		next = (next%len(authMethodOrder) + len(authMethodOrder)) % len(authMethodOrder)
+	} else {
+		if next < 0 {
+			next = 0
+		} else if next >= len(authMethodOrder) {
+			next = len(authMethodOrder) - 1
+		}
+	}
+	m.setAuthMethod(authMethodOrder[next])
+}
+
+func (m *model) exitAuthToChat() (tea.Model, tea.Cmd) {
+	m.closeAuthSession()
+	m.authMode = false
+	m.authError = ""
+	m.authInput.Blur()
+	_ = m.input.Focus()
+	m.status = "ready"
+	m.statusLevel = statusIdle
+	return m, textinput.Blink
+}
+
+func (m *model) startBrowserAuth() (tea.Model, tea.Cmd) {
+	m.closeAuthSession()
+	session, err := startBrowserAuthSession(defaultBrowserAuthTimeout)
+	if err != nil {
+		m.authError = "could not start local login server: " + err.Error()
+		return m, nil
+	}
+	if err := session.LaunchBrowser(); err != nil {
+		m.authError = err.Error()
+		m.configureAuthInput()
+		m.status = "browser login unavailable"
+		m.statusLevel = statusError
+		return m, nil
+	}
+
+	m.authSession = session
 	m.authError = ""
 	m.authInput.SetValue("")
-	m.authInput.EchoMode = textinput.EchoPassword
+	m.configureAuthInput()
+	m.status = "waiting for browser sign-in"
+	m.statusLevel = statusWorking
+	return m, tea.Batch(textinput.Blink, waitForBrowserAuth(session))
+}
+
+func (m *model) startSSOBrowserAuth() (tea.Model, tea.Cmd) {
+	m.closeAuthSession()
+	session, err := startBrowserAuthSession(defaultBrowserAuthTimeout)
+	if err != nil {
+		m.authError = "could not start local login server: " + err.Error()
+		return m, nil
+	}
+	m.authSession = session
+	m.authLocalURL = session.URL()
+	m.authError = ""
+	m.authInput.SetValue("")
+	if err := session.LaunchStandardBrowser(); err != nil {
+		m.authError = "could not open browser automatically — open " + session.URL() + " manually"
+	}
+	m.configureAuthInput()
+	m.status = "waiting for browser sign-in"
+	m.statusLevel = statusWorking
+	return m, tea.Batch(textinput.Blink, waitForBrowserAuth(session))
+}
+
+// beginAuth switches the TUI into token entry, used on first run and ctrl+t.
+func (m *model) beginAuth() {
+	m.closeAuthSession()
+	m.authMode = true
+	m.authError = ""
+	if m.authMethod == "" {
+		if m.authConfigPath != "" {
+			m.authMethod = loadAuthMethodAt(m.authConfigPath)
+		} else {
+			m.authMethod = loadAuthMethod()
+		}
+	}
+	m.authInput.SetValue("")
+	m.configureAuthInput()
 	_ = m.authInput.Focus()
 	m.input.Blur()
 	m.status = "token required"
@@ -1201,19 +1500,56 @@ func (m *model) beginAuth() {
 func (m *model) updateAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
+		m.closeAuthSession()
 		return m, tea.Quit
 	case "esc":
 		if m.token != "" {
-			m.authMode = false
+			return m.exitAuthToChat()
+		}
+		if m.authSession != nil {
+			m.closeAuthSession()
+			m.configureAuthInput()
 			m.authError = ""
-			m.authInput.Blur()
-			_ = m.input.Focus()
-			m.status = "ready"
+			m.authInput.SetValue("")
+			m.status = "browser login canceled"
 			m.statusLevel = statusIdle
-			return m, textinput.Blink
+			return m, nil
 		}
 		return m, tea.Quit
+	case "tab", "ctrl+b":
+		m.stepAuthMethod(1, true)
+		return m, nil
+	case "shift+tab":
+		m.stepAuthMethod(-1, true)
+		return m, nil
+	case "left":
+		if m.authInput.Value() == "" {
+			m.stepAuthMethod(-1, false)
+			return m, nil
+		}
+	case "right":
+		if m.authInput.Value() == "" {
+			m.stepAuthMethod(1, false)
+			return m, nil
+		}
+	case "ctrl+o":
+		if m.authSession != nil && m.authSession.IsSSO() {
+			if err := openBrowser(m.authSession.URL()); err != nil {
+				m.authError = "could not open browser automatically — open " + m.authSession.URL() + " manually"
+			} else {
+				m.authError = ""
+			}
+			return m, nil
+		}
 	case "enter":
+		if m.authSession == nil && strings.TrimSpace(m.authInput.Value()) == "" {
+			if m.authMethod == authMethodBrowser {
+				return m.startBrowserAuth()
+			}
+			if m.authMethod == authMethodSSO {
+				return m.startSSOBrowserAuth()
+			}
+		}
 		return m.submitAuth()
 	case "ctrl+r":
 		if m.authInput.EchoMode == textinput.EchoPassword {
@@ -1230,12 +1566,50 @@ func (m *model) updateAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) submitAuth() (tea.Model, tea.Cmd) {
-	token := normalizeToken(m.authInput.Value())
+	raw := strings.TrimSpace(m.authInput.Value())
+
+	if m.authSession != nil {
+		if raw == "" {
+			if m.authSession.IsClosed() && !m.authSession.HasToken() {
+				isSSO := m.authSession.IsSSO()
+				m.closeAuthSession()
+				if isSSO {
+					return m.startSSOBrowserAuth()
+				}
+				return m.startBrowserAuth()
+			}
+			if m.authSession.HasToken() {
+				m.authError = "paste the security code shown in your browser"
+			} else {
+				m.authError = "finish signing in at chat.deepseek.com or paste a token"
+			}
+			return m, nil
+		}
+		token, matched, err := m.authSession.Resolve(raw)
+		if err != nil {
+			if errors.Is(err, errBrowserAuthExpired) {
+				m.closeAuthSession()
+				m.configureAuthInput()
+			}
+			m.authError = err.Error()
+			return m, nil
+		}
+		if matched {
+			return m.completeAuth(token)
+		}
+	}
+
+	token := normalizeToken(raw)
 	if token == "" {
 		m.authError = "token is empty"
 		return m, nil
 	}
 
+	return m.completeAuth(token)
+}
+
+func (m *model) completeAuth(token string) (tea.Model, tea.Cmd) {
+	m.closeAuthSession()
 	m.authError = ""
 	m.token = token
 	m.client = NewAPIClient(token)
@@ -1243,7 +1617,7 @@ func (m *model) submitAuth() (tea.Model, tea.Cmd) {
 
 	m.authMode = false
 	m.authInput.SetValue("")
-	m.authInput.EchoMode = textinput.EchoPassword
+	m.configureAuthInput()
 	m.authInput.Blur()
 	_ = m.input.Focus()
 	m.newChat()
@@ -1561,7 +1935,25 @@ func wrapText(text string, width int) string {
 
 func normalizeToken(s string) string {
 	s = strings.TrimSpace(s)
-	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		var unquoted string
+		if err := json.Unmarshal([]byte(s), &unquoted); err == nil {
+			s = strings.TrimSpace(unquoted)
+		}
+	}
+	s = strings.TrimSpace(strings.Trim(s, `"'`))
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		var payload struct {
+			Value *string `json:"value"`
+		}
+		if err := json.Unmarshal([]byte(s), &payload); err == nil && payload.Value != nil {
+			s = strings.TrimSpace(*payload.Value)
+		}
+	}
+	s = strings.TrimSpace(strings.Trim(s, `"'`))
 	if len(s) >= 7 && strings.EqualFold(s[:7], "bearer ") {
 		s = strings.TrimSpace(s[7:])
 	}
@@ -1740,6 +2132,8 @@ type stealthOptions struct {
 	filePath  string
 	noHint    bool
 	help      bool
+	login     bool
+	loginSSO  bool
 	think     bool
 	noSearch  bool
 	exportID  string
@@ -1840,6 +2234,10 @@ func parseStealthArgs(args []string) (stealthOptions, error) {
 			opts.noHint = true
 		case arg == "-h", arg == "--help", arg == "-help":
 			opts.help = true
+		case arg == "--login", arg == "-login":
+			opts.login = true
+		case arg == "--login-sso", arg == "-login-sso":
+			opts.loginSSO = true
 		case arg == "--token", arg == "-token":
 			if i+1 >= len(args) {
 				return opts, errors.New("--token requires a value")
@@ -2069,6 +2467,10 @@ func runStealthMode(args []string) int {
 		stealthUsage(os.Stdout)
 		return 0
 	}
+	if opts.login || opts.loginSSO {
+		useSSO := opts.loginSSO || loadAuthMethod() == authMethodSSO
+		return runLoginModeWithOptions(os.Stdin, os.Stdout, os.Stderr, tokenPath(), useSSO)
+	}
 
 	token := normalizeToken(opts.token)
 	if token == "" {
@@ -2167,6 +2569,8 @@ flags:
       --no-search    disable web search retrieval
       --serve [ADDR] start an OpenAI-compatible HTTP API server (default 127.0.0.1:8080)
       --serve-key K  require Bearer/X-API-Key K for --serve requests
+      --login        sign in via local browser flow and save userToken
+      --login-sso    sign in via standard default browser (Google / Apple SSO)
       --token TOKEN  DeepSeek web userToken (overrides env and config file)
   -h, --help         show this help
       --version      print version and exit
@@ -2216,6 +2620,120 @@ func tokenOnly(args []string) (string, bool) {
 // entry point
 // -----------------------------------------------------------------------------
 
+func runLoginMode(in io.Reader, out, errOut io.Writer, tokenFilePath string) int {
+	return runLoginModeWithOptions(in, out, errOut, tokenFilePath, loadAuthMethod() == authMethodSSO)
+}
+
+func runLoginModeWithOptions(in io.Reader, out, errOut io.Writer, tokenFilePath string, useSSO bool) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	session, err := startBrowserAuthSession(defaultBrowserAuthTimeout)
+	if err != nil {
+		fmt.Fprintln(errOut, "deepseek-tui login:", err)
+		return 1
+	}
+	defer session.Close()
+
+	if useSSO {
+		fmt.Fprintln(out, "Local SSO page:", session.URL())
+		if err := session.LaunchStandardBrowser(); err != nil {
+			fmt.Fprintln(out, "Could not open browser automatically; open the URL above manually.")
+		} else {
+			fmt.Fprintln(out, "Opened default browser. Sign in at chat.deepseek.com, then copy the security code.")
+		}
+	} else {
+		if err := session.LaunchBrowser(); err != nil {
+			fmt.Fprintln(errOut, "deepseek-tui login:", err)
+			return 1
+		}
+		fmt.Fprintln(out, "Opened browser for", deepSeekChatURL+".")
+		fmt.Fprintln(out, "Sign in to DeepSeek; once redirected to the confirmation page, paste the security code below.")
+	}
+
+	type lineResult struct {
+		line string
+		err  error
+	}
+	lines := make(chan lineResult, 1)
+	go func() {
+		reader := bufio.NewReader(in)
+		for {
+			line, readErr := reader.ReadString('\n')
+			lines <- lineResult{line: line, err: readErr}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	capturedCh := session.Captured()
+	sessionDone := session.Done()
+	needPrompt := true
+	for {
+		if needPrompt {
+			if session.HasToken() {
+				fmt.Fprint(out, "Enter security code: ")
+			} else {
+				fmt.Fprint(out, "Enter security code (or token): ")
+			}
+			needPrompt = false
+		}
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(errOut, "\ndeepseek-tui: login canceled")
+			return 130
+		case <-capturedCh:
+			capturedCh = nil
+			fmt.Fprint(out, "\nLogin confirmed — enter security code: ")
+		case <-sessionDone:
+			sessionDone = nil
+			if !session.HasToken() {
+				fmt.Fprintln(errOut, "\ndeepseek-tui: browser login session timed out or closed")
+				return 1
+			}
+		case res := <-lines:
+			trimmed := strings.TrimSpace(res.line)
+			if trimmed == "" {
+				if res.err != nil {
+					fmt.Fprintln(errOut, "\ndeepseek-tui: login aborted")
+					return 1
+				}
+				needPrompt = true
+				continue
+			}
+
+			token, matched, resolveErr := session.Resolve(trimmed)
+			if resolveErr != nil {
+				fmt.Fprintln(errOut, "deepseek-tui login:", resolveErr)
+				if res.err != nil || errors.Is(resolveErr, errBrowserAuthExpired) {
+					return 1
+				}
+				needPrompt = true
+				continue
+			}
+			if !matched {
+				token = normalizeToken(trimmed)
+				if token == "" {
+					fmt.Fprintln(errOut, "deepseek-tui login: token is empty")
+					if res.err != nil {
+						return 1
+					}
+					needPrompt = true
+					continue
+				}
+			}
+
+			if err := saveToken(tokenFilePath, token); err != nil {
+				fmt.Fprintln(errOut, "deepseek-tui login: save token:", err)
+				return 1
+			}
+			fmt.Fprintln(out, "Saved DeepSeek token to", tokenFilePath)
+			return 0
+		}
+	}
+}
+
 func runTUI(tokenOverride string) {
 	token := normalizeToken(tokenOverride)
 	if token == "" {
@@ -2227,7 +2745,9 @@ func runTUI(tokenOverride string) {
 		os.Exit(1)
 	}
 
-	program := tea.NewProgram(newModel(token), tea.WithAltScreen())
+	m := newModel(token)
+	defer m.closeAuthSession()
+	program := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := program.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "deepseek-tui:", err)
 		os.Exit(1)

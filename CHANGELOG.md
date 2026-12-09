@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
 ### Added
 
 - Local API server mode (`--serve [ADDR]`, default `127.0.0.1:8080`, and
@@ -25,6 +27,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Prefix-matched session cache (`serveSessionCache`) and concurrency limiter so
   multi-turn agent tool loops stay within one DeepSeek chat session.
 - Comprehensive unit and mock-upstream tests in `test/server_test.go`.
+- 3-mode selectable auth screen (`[ Paste Token ]`, `[ Browser Login ]`,
+  `[ Google / SSO ]`), persisted in `~/.config/deepseek.auth` (mode `0600`) and
+  overridable via `DEEPSEEK_AUTH_METHOD=paste|browser|sso`.
+- Pure-Go local Browser Login (`auth_browser.go`) with OS default-browser
+  priority (`xdg-settings` on Linux, LaunchServices on macOS, registry
+  `UserChoice` on Windows), pure-stdlib RFC 6455 WebSocket + loopback HTTP
+  clients for Chromium CDP (Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Arc,
+  Thorium, including Flatpak/Snap installs) and Firefox WebDriver BiDi (Firefox,
+  Developer Edition/Nightly, LibreWolf, Waterfox, Zen), salted SHA-256
+  `DS-XXXX-XXXX-XXXX` security-code verification (`subtle.ConstantTimeCompare`),
+  and DeepSeek-styled local `/complete` page that immediately shuts down the HTTP
+  server once flushed.
+- Standard Browser `[ Google / SSO ]` mode (`--login-sso`, `GET /`,
+  `POST /callback`) opening the user's normal default browser with zero
+  debugging flags for Google/Apple OAuth, plus optional MV3 companion extension
+  (`extension/`) supporting Chrome/Edge/Brave/Arc/Vivaldi and Firefox 121+.
+- `--login` and `--login-sso` CLI commands, DeepSeek `localStorage` JSON
+  `{"value":"..."}` normalization in `normalizeToken`, and expanded tests in
+  `test/auth_browser_test.go` and `test/main_test.go`.
 
 ### Fixed
 
@@ -119,6 +140,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   history was rewritten to purge the embedded identifier; older clones must be
   re-cloned.
 
+[Unreleased]: https://github.com/chriz-3656/deepseek-tui/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/chriz-3656/deepseek-tui/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/chriz-3656/deepseek-tui/releases/tag/v0.4.0

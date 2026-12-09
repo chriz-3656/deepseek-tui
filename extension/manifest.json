@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "deepseek-tui Login Bridge",
+  "version": "0.1.0",
+  "description": "Optional companion bridge that relays your DeepSeek session token strictly to deepseek-tui on 127.0.0.1.",
+  "permissions": [
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://chat.deepseek.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "deepseek-tui-bridge@local",
+      "strict_min_version": "121.0"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "local_bridge.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "deepseek-tui Login Bridge",
+    "default_popup": "popup.html"
+  }
+}

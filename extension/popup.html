@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>deepseek-tui Login Bridge</title>
+<style>
+  :root {
+    color-scheme: dark light;
+    --bg: #0b0e17;
+    --card: #141824;
+    --border: rgba(125, 145, 194, 0.25);
+    --fg: #edf1fc;
+    --muted: #9aa5c2;
+    --accent: #4d6bfe;
+    --ok: #6ee7b7;
+    --err: #f7768e;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f3f6fc;
+      --card: #ffffff;
+      --border: rgba(29, 78, 216, 0.18);
+      --fg: #111827;
+      --muted: #4b5563;
+      --accent: #4d6bfe;
+      --ok: #15803d;
+      --err: #b91c1c;
+    }
+  }
+  body {
+    width: 300px;
+    margin: 0;
+    padding: 14px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  h1 { margin: 0 0 6px; font-size: 14px; }
+  p { margin: 0 0 12px; color: var(--muted); }
+  button {
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .status { margin-top: 10px; font-size: 12px; min-height: 16px; color: var(--muted); }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>deepseek-tui Login Bridge</h1>
+    <p>Relays your signed-in <code>chat.deepseek.com</code> token strictly to <code>deepseek-tui</code> on <code>127.0.0.1</code>.</p>
+    <button id="sendBtn" type="button">Send Token to Local Page</button>
+    <div id="status" class="status"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
