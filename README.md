@@ -47,8 +47,11 @@ enter send · ctrl+d think · ctrl+s search · ctrl+r chats · ctrl+n new · ctr
   continuation working, supports pagination, and can delete a chat with
   confirmation.
 - Token discovery from `DEEPSEEK_TOKEN`, then `~/.config/deepseek.token`, with
-  a `--token` bypass and an in-TUI token screen that supports typing and
-  bracketed paste.
+  a `--token` bypass, `--login` / `--login-sso` CLI commands, and a 3-mode
+  in-TUI auth screen supporting **Paste Token** (typing & bracketed paste),
+  100% local `127.0.0.1` **Browser Login** (Chromium CDP & Firefox WebDriver
+  BiDi), and **Google / SSO** (standard browser + optional `extension/`
+  companion).
 - Tolerant response decoding: flat `{"id": ...}` and the production
   `data.biz_data...` envelope both work.
 - Assistant replies rendered as terminal Markdown: headings, emphasis,
@@ -129,6 +132,8 @@ Control reasoning mode and web search retrieval:
 | `--no-search` | disable web search retrieval |
 | `--serve [ADDR]` | start local OpenAI / Responses / Anthropic API server (default `127.0.0.1:8080`) |
 | `--serve-key KEY` | require `Authorization: Bearer KEY` or `X-API-Key` for `--serve` |
+| `--login` | sign in via local browser flow and save `userToken` |
+| `--login-sso` | sign in via standard default browser (Google / Apple SSO) |
 | `--token TOKEN` | DeepSeek web userToken (overrides env and config file) |
 | `-h, --help` | show usage help and exit |
 | `--version` | print version and exit |
@@ -222,36 +227,110 @@ chat on every turn.
 }
 ```
 
-## Token
+## Token & Browser Login
 
 The app reads the token in this order:
 
 1. `--token` flag.
 2. `DEEPSEEK_TOKEN` environment variable.
 3. `~/.config/deepseek.token`.
-4. The token screen inside the TUI. Input is masked with dots by default,
-   supports normal typing and bracketed paste (`ctrl+v` or right-click),
-   and saves to `~/.config/deepseek.token` with mode `0600` on enter.
-   Press `ctrl+r` on that screen to reveal the token; press it again to
-   hide it.
+4. The auth screen inside the TUI (or `deepseek-tui --login` from the CLI).
+
+The TUI auth screen has a 3-option selector at the top (**`[ Paste Token ]`**,
+**`[ Browser Login ]`**, and **`[ Google / SSO ]`**), switchable with `tab`
+(or `shift+tab`, `ctrl+b`, or `left`/`right` when the input is empty). Your
+choice is remembered in `~/.config/deepseek.auth` (mode `0600`) and can be
+overridden with `DEEPSEEK_AUTH_METHOD=paste|browser|sso` (default: `paste`).
+
+### Option A: Paste Token (default)
+
+Input is masked with dots by default, supports normal typing and bracketed
+paste (`ctrl+v` or right-click), and saves to `~/.config/deepseek.token` with
+mode `0600` on `enter`. It accepts a raw token, a `Bearer ...` prefix, or the
+full JSON string stored by DeepSeek (`{"value":"..."}`). Press `ctrl+r` on that
+screen to reveal or hide the input.
 
 Grab the value from the web client: open `https://chat.deepseek.com`, open
 DevTools → Application → Local Storage → `userToken`, and copy the value.
-A leading `Bearer ` prefix is stripped automatically.
+
+### Option B: Local Browser Login (`127.0.0.1`)
+
+Best for email/phone, password, 2FA, and Turnstile/CAPTCHA sign-ins without
+sending credentials or tokens to any external server and without opening
+DevTools (for Google/Apple OAuth, use **Option C: `Google / SSO`** below):
+
+1. Select **`[ Browser Login ]`** in the TUI and press `enter`, or run:
+
+   ```bash
+   ./deepseek-tui --login
+   ```
+
+2. `deepseek-tui` detects your OS default web browser (`xdg-settings` on Linux,
+   LaunchServices on macOS, registry `UserChoice` on Windows) and picks the
+   matching automation engine, falling back to whichever supported browser is
+   installed:
+   - **Chromium-based (CDP):** Chrome, Chromium, Edge, Brave, Vivaldi, Opera,
+     Arc, and Thorium (including Linux Flatpak/Snap installs).
+   - **Firefox-based (WebDriver BiDi):** Firefox, Firefox Developer Edition /
+     Nightly, LibreWolf, Waterfox, and Zen (including Linux Flatpak/Snap installs).
+   - **Safari:** Safari does not expose local CDP or WebDriver BiDi automation,
+     so Safari users should press `tab` to use **Paste Token** (or install any
+     supported Chromium or Firefox browser above).
+   It starts an ephemeral loopback server on `127.0.0.1:0` with a random
+   `state` nonce (auto-expiring after 5 minutes if unused) and opens
+   `https://chat.deepseek.com` in an isolated temporary profile window.
+3. Sign in normally on `chat.deepseek.com` (email/phone, password, 2FA, and
+   Turnstile). Once confirmed on `https://chat.deepseek.com` outside `/sign_in`
+   or `/login`, the pure-Go loopback CDP or WebDriver BiDi client captures
+   `userToken`, generates a fresh 32-byte `codeSalt` and one-time security code
+   (`DS-XXXX-XXXX-XXXX`, stored only as `sha256(codeSalt || canonicalCode)`),
+   and navigates the tab to `http://127.0.0.1:<port>/complete?state=<state>`
+   (never placing `userToken` in redirect URLs or HTML).
+4. The local `/complete` page displays **"DeepSeek Login Complete"** with your
+   one-time security code and a **Copy Security Code** button, and **immediately
+   shuts down** the local HTTP server.
+5. Paste that security code into `deepseek-tui` (which updates live as soon as
+   login is confirmed) to verify it against `codeHash`, close the temporary
+   browser window and profile directory, and save `~/.config/deepseek.token`.
+
+### Option C: Standard Browser (`Google / SSO`) + Optional Companion Extension
+
+If Google/Apple OAuth blocks automated browser windows (`"This browser or app
+may not be secure"`), use **`[ Google / SSO ]`** in the TUI or run:
+
+```bash
+./deepseek-tui --login-sso
+```
+
+This starts a one-shot local page on `127.0.0.1:0` and opens it in your
+regular default browser with **zero debugging flags**:
+
+- **With the optional `extension/` installed (zero copy-paste):** Load the
+  Manifest V3 companion extension in `extension/` (`chrome://extensions` with
+  Developer mode → **Load unpacked** in Chrome/Edge/Brave/Arc/Vivaldi, or
+  `about:debugging` → **Load Temporary Add-on…** selecting
+  `extension/manifest.json` in Firefox 121+). Once you sign in on
+  `https://chat.deepseek.com`, the extension automatically `POST`s the session
+  token to `127.0.0.1` and redirects to `/complete?state=<state>` so you only
+  paste the `DS-XXXX-XXXX-XXXX` security code.
+- **Without the extension:** Use the 1-click bookmarklet (`POST /callback`),
+  or run `copy(localStorage.getItem('userToken'))` in DevTools Console and
+  submit the paste form on the local page to generate the security code.
+
+See [extension/README.md](extension/README.md) for details.
 
 ```bash
 export DEEPSEEK_TOKEN="..."
 ./deepseek-tui
 ```
 
-Or skip the token screen entirely:
+Or skip the auth screen entirely:
 
 ```bash
 ./deepseek-tui --token "..."
 ```
 
-`ctrl+t` reopens the token screen inside a running session. Input is masked
-by default; `ctrl+r` on the token screen shows or hides it.
+`ctrl+t` reopens the auth screen inside a running session.
 
 ## Keys
 
@@ -273,7 +352,7 @@ Inside recent chats: `e` exports the chat to a local `./<title>.md` Markdown fil
 
 Attaching files: drag and drop any file directly into the terminal window, or type `/file <path> <optional prompt>` to upload and attach a local document to your message.
 
-On the token screen, `ctrl+r` toggles between masked and visible input.
+On the auth screen, `tab` (or `shift+tab`, `ctrl+b`) switches between **Paste Token**, **Browser Login**, and **Google / SSO**, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session (or returns to chat if already signed in).
 
 ## API flow
 
@@ -362,6 +441,8 @@ a40318e6b7af56bf27cf_1790959021012_58595
 
 ```
 main.go             Bubble Tea model/update/view, auth, CLI mode, entry point
+auth_browser.go     selectable auth preference, CDP/BiDi/SSO browser login, /complete server
+extension/          optional MV3 companion extension for Google / SSO mode
 server.go           --serve HTTP server, OpenAI Chat Completions, tool parser, session cache
 server_protocols.go OpenAI Responses (/v1/responses) & Anthropic Messages (/v1/messages) adapters
 markdown.go         Markdown parser, tables, code fences, styled wrapping, render cache

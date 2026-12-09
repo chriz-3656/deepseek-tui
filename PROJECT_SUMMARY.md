@@ -1,6 +1,6 @@
 # deepseek-tui — Project Summary
 
-> Status snapshot: **2026-11-26** · Latest release: **v0.7.0** · Language: **Go 1.24+** · License: **MIT**
+> Status snapshot: **2026-12-09** · Latest release: **v0.8.0** · Language: **Go 1.24+** · License: **MIT**
 
 ## 1. Project at a glance
 
@@ -18,6 +18,7 @@ The application provides:
 - **Headless / Stealth CLI Mode**: Non-interactive prompt execution (`deepseek-tui "prompt"`) with code-only extraction filters (`-c, --code`, `-1, --first`, `-l, --lang LANG`);
 - **Multi-Turn Session State**: Server-authoritative chat sessions, title tracking, parent message chaining, and a recent-chats drawer with pagination and deletion;
 - **Dependency-Free Markdown Renderer**: Built-in renderer supporting headings, styled spans, task lists, GFM tables, and fenced code blocks;
+- **Selectable Auth & Local Browser Login (`--login`, `--login-sso`)**: 3-mode auth screen (`Paste Token`, `Browser Login`, `Google / SSO`) persisted in `~/.config/deepseek.auth`, pure-Go Chromium CDP and Firefox WebDriver BiDi auto-capture with OS default-browser priority, salted SHA-256 `DS-XXXX-XXXX-XXXX` code verification on a DeepSeek-styled local `/complete` page, and an optional MV3 companion extension (`extension/`);
 - **Dedicated Test Suite**: Cleanly segregated `test/` package with extensive unit tests and end-to-end integration tests using isolated mock HTTP servers via `DEEPSEEK_BASE_URL`;
 - **Cross-Platform Releases**: Pre-built static binaries for Linux, macOS, and Windows across `amd64` and `arm64`.
 
@@ -41,7 +42,7 @@ Repository: `https://github.com/chriz-3656/deepseek-tui`
   - `esc`: cancels active response generation immediately while streaming.
   - `ctrl+r`: toggles recent chats drawer.
   - `ctrl+n`: resets active conversation and starts a fresh session.
-  - `ctrl+t`: opens token entry panel with `ctrl+r` token reveal/hide toggle.
+  - `ctrl+t`: opens the 3-mode auth manager (`Paste Token`, `Browser Login`, `Google / SSO`, `ctrl+r` reveal/hide toggle).
 - **Drag-and-Drop Auto-Formatting**:
   - Dragging and dropping a file from desktop or terminal file managers formats the input line into `/file <path> <optional prompt>`.
   - Automatically handles double quotes, single quotes, backslash-escapes, raw spaces, and `file://` URI schemes.
@@ -116,7 +117,16 @@ Implemented in `markdown.go`:
 - Dependency-free block scanner parsing headings, task lists, tables, blockquotes, horizontal rules, and fenced code.
 - Preserves indentation and handles tab expansion inside code blocks.
 - Viewport width wrapping with styled span calculations and ANSI escape preservation.
-- LRU render caching keyed by text content and terminal width.
+- Single-entry reply/thinking render caching keyed by text length and terminal width.
+
+### 2.7 Selectable Auth, Local Browser Login & Companion Extension
+
+Implemented across `auth_browser.go`, `clientenv.go`, `main.go`, and `extension/`:
+
+- **3-Mode Auth Selector**: `[ Paste Token ]`, `[ Browser Login ]`, and `[ Google / SSO ]` switchable in the TUI (`tab` / `shift+tab` / `ctrl+b` / `left` / `right`) and persisted to `~/.config/deepseek.auth` (`0600`) with `DEEPSEEK_AUTH_METHOD` override.
+- **Pure-Go Browser Automation (`Browser Login`)**: Detects the OS default browser (`xdg-settings`, LaunchServices, Windows `UserChoice`) and connects over loopback RFC 6455 WebSocket using either Chromium CDP (Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Arc, Thorium) or Firefox WebDriver BiDi (Firefox, Developer Edition/Nightly, LibreWolf, Waterfox, Zen).
+- **Completion-Only Security Code Handoff**: Captures `userToken` after confirming `https://chat.deepseek.com` outside `/sign_in` and `/login`, generates a 32-byte salt and `DS-XXXX-XXXX-XXXX` security code checked via `subtle.ConstantTimeCompare`, renders the DeepSeek-styled `/complete` copy-code page, and immediately shuts down the `127.0.0.1` HTTP server.
+- **Standard Browser (`Google / SSO`) & Extension (`extension/`)**: Launches the default browser without debugging flags (`--login-sso`) so Google/Apple OAuth succeeds normally, pairing with a minimal MV3 companion extension (`manifest.json` supporting Chrome/Edge/Brave and Firefox 121+) or bookmarklet/snippet fallback.
 
 ---
 
@@ -124,6 +134,7 @@ Implemented in `markdown.go`:
 
 | Tag | Date | Highlights |
 | --- | --- | --- |
+| `v0.8.0` | 2026-12-09 | 3-mode auth screen (`Paste Token`, `Browser Login`, `Google / SSO`), pure-Go Chromium CDP & Firefox WebDriver BiDi auto-capture, salted SHA-256 `/complete` security-code flow, `--login`/`--login-sso`, and MV3 companion extension (`extension/`) |
 | `v0.7.0` | 2026-11-26 | Local OpenAI/Responses/Anthropic API server (`--serve`), streaming and non-streaming tool calling with DSML support, virtual model routing, session reuse, and HTTP 200 error-envelope detection |
 | `v0.6.0` | 2026-11-20 | File attachments (`/file/upload_file` PoW), terminal drag-and-drop auto-detection, reasoning & search toggles (`ctrl+d`, `ctrl+s`, `--think`, `--no-search`), stream cancellation (`esc`), markdown session export (`e`, `--export`), and dedicated `test/` suite |
 | `v0.5.1` | 2026-11-17 | Code extraction filters (`-1, --first`, `-l, --lang`), language aliases, prompt hint injection, and exit code 3 |
@@ -138,6 +149,11 @@ Implemented in `markdown.go`:
 ---
 
 ## 4. Key fixes and evolutions
+
+### v0.8.0
+- **Zero-DevTools Local Browser Login**: Added pure-Go RFC 6455 WebSocket CDP and WebDriver BiDi clients (`auth_browser.go`) with OS default-browser priority, post-login salted SHA-256 `DS-XXXX-XXXX-XXXX` verification, and DeepSeek-styled `/complete` UI.
+- **Google / Apple SSO Support**: Added `[ Google / SSO ]` standard-browser mode (`--login-sso`) with zero debugging flags and an optional cross-browser MV3 companion extension (`extension/`) for Chrome/Edge/Brave and Firefox 121+.
+- **Token Normalization**: Updated `normalizeToken` to extract DeepSeek's `localStorage` JSON object (`{"value":"..."}`) alongside raw and `Bearer ` tokens.
 
 ### v0.7.0
 - **Local Agent API Server**: Added `--serve` with OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages endpoints, virtual DeepSeek model routing, and streaming/non-streaming tool-call parsing for both `<tool_call>` JSON and native DSML tags.
@@ -197,6 +213,8 @@ Requests carry the following headers:
 ```
 deepseek-tui/
 ├── main.go                     # Entry point, TUI model/update/view, CLI flag parsing, stealth mode
+├── auth_browser.go             # Selectable auth preference, CDP/BiDi/SSO browser login, /complete server
+├── extension/                  # Optional MV3 companion browser extension for Google / SSO mode
 ├── server.go                   # --serve HTTP server, OpenAI Chat Completions, tool parser, session cache
 ├── server_protocols.go         # OpenAI Responses (/v1/responses) & Anthropic Messages (/v1/messages) adapters
 ├── api.go                      # HTTP client, PoW submission, SSE parser, file uploads, history export
@@ -209,6 +227,7 @@ deepseek-tui/
 ├── CHANGELOG.md                # Detailed release notes per version
 └── test/                       # Dedicated test suite directory
     ├── api_test.go             # API client, envelope parsing, PoW headers, SSE protocols
+    ├── auth_browser_test.go    # Browser discovery, CDP/BiDi/SSO flows, salted SHA-256 verification, --login
     ├── clientenv_test.go       # Device ID persistence, permissions, locale, UA derivation
     ├── main_test.go            # TUI state transitions, drag-and-drop parsing, hotkey toggles
     ├── markdown_test.go        # Markdown block parsing, styling, tables, render cache
@@ -294,6 +313,8 @@ deepseek-tui
 | `--search` / `--no-search` | Enable or disable Web Search retrieval |
 | `--serve [ADDR]` | Start local OpenAI / Responses / Anthropic API server (`127.0.0.1:8080`) |
 | `--serve-key KEY` | Require Bearer / `X-API-Key` for `--serve` requests |
+| `--login` | Sign in via local browser flow and save `userToken` |
+| `--login-sso` | Sign in via standard default browser (Google / Apple SSO) |
 | `--token TOKEN` | DeepSeek userToken (overrides environment and config file) |
 | `-h, --help` | Display help and usage instructions |
 | `--version` | Print version information |
@@ -316,3 +337,5 @@ deepseek-tui
 | `r` | — | Refresh session list |
 | `l` | — | Load more session pages |
 | `ctrl+c` | Quit application | Quit application |
+
+On the auth screen, `tab` / `shift+tab` / `ctrl+b` switches between `Paste Token`, `Browser Login`, and `Google / SSO`, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session.

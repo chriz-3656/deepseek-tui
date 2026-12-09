@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.0] - 2026-12-09
+
+### Added
+
+- Selectable 3-mode authentication screen (`[ Paste Token ]`, `[ Browser Login ]`,
+  and `[ Google / SSO ]`) with preference persistence in
+  `~/.config/deepseek.auth` (`0600`) and `DEEPSEEK_AUTH_METHOD=paste|browser|sso`
+  override.
+- Pure-Go loopback browser login (`auth_browser.go`) with OS default-browser
+  detection (`xdg-settings` on Linux, LaunchServices on macOS, registry
+  `UserChoice` on Windows), supporting Chromium-family browsers via CDP (Chrome,
+  Chromium, Edge, Brave, Vivaldi, Opera, Arc, Thorium) and Firefox-family
+  browsers via WebDriver BiDi (Firefox, Developer Edition/Nightly, LibreWolf,
+  Waterfox, Zen).
+- Post-login salted SHA-256 verification (`DS-XXXX-XXXX-XXXX` one-time
+  security code checked via `subtle.ConstantTimeCompare`) and DeepSeek-styled
+  local `/complete` handoff page that shuts down the `127.0.0.1` HTTP server
+  immediately after rendering while keeping `userToken` out of URLs and HTML.
+- Standard-browser `[ Google / SSO ]` mode (zero debugging flags for Google/Apple
+  OAuth) with `--login` / `--login-sso` CLI flags, plus an optional Manifest V3
+  companion browser extension (`extension/`) compatible with Chrome/Edge/Brave
+  and Firefox 121+.
+- `normalizeToken` support for extracting DeepSeek's `localStorage` JSON object
+  (`{"value":"..."}`), plus comprehensive unit, HTTP/WebSocket, TUI, and CLI
+  tests in `test/auth_browser_test.go` and `test/main_test.go`.
+
 ## [0.7.0] - 2026-11-26
 
 ### Added
@@ -119,6 +147,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   history was rewritten to purge the embedded identifier; older clones must be
   re-cloned.
 
+[Unreleased]: https://github.com/chriz-3656/deepseek-tui/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/chriz-3656/deepseek-tui/compare/v0.5.0...v0.5.1

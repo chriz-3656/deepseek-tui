@@ -27,8 +27,9 @@ func configFilePath(name string) string {
 	return name
 }
 
-func tokenPath() string    { return configFilePath("deepseek.token") }
-func deviceIDPath() string { return configFilePath("deepseek.device") }
+func tokenPath() string      { return configFilePath("deepseek.token") }
+func deviceIDPath() string   { return configFilePath("deepseek.device") }
+func authMethodPath() string { return configFilePath("deepseek.auth") }
 
 // writePrivateFile writes value to path with mode 0600, creating the parent
 // directory with mode 0700. It writes through a temporary file and renames it
