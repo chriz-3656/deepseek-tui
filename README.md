@@ -475,6 +475,8 @@ the repository history was rewritten and force-pushed to purge the embedded
 identifier from every commit. Build only from `v0.4.0` or newer; if you have an
 older clone, re-clone it.
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/chriz-3656/deepseek-tui?utm_source=readme&utm_medium=badge)
+
 ## License
 
 MIT
