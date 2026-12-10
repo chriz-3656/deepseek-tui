@@ -1,6 +1,6 @@
 # deepseek-tui — Project Summary
 
-> Status snapshot: **2026-12-09** · Latest release: **v0.8.0** · Language: **Go 1.24+** · License: **MIT**
+> Status snapshot: **2026-12-10** · Latest release: **v0.8.1** · Language: **Go 1.24+** · License: **MIT**
 
 ## 1. Project at a glance
 
@@ -8,7 +8,7 @@
 
 The application provides:
 
-- **Interactive Terminal UI**: Built with Bubble Tea and Lip Gloss, featuring live streaming replies, responsive layouts, and adaptive color themes;
+- **Interactive Terminal UI**: Built with Bubble Tea and Lip Gloss, featuring an embedded TrueColor half-block whale logo (`logo.png`) on welcome/auth screens, live streaming replies, responsive layouts, and adaptive color themes;
 - **Native Proof-of-Work Engine**: Pure-Go implementation of `DeepSeekHashV1` (a custom 23-round Keccak-f[1600] permutation) solving challenges for both chat completions and file uploads in milliseconds;
 - **Document & File Attachments**: Local file upload pipeline (`/api/v0/file/upload_file`) with native PoW challenge solving, terminal drag-and-drop path auto-detection, `/file <path>` TUI command, and `-f, --file` CLI flag;
 - **Local Agent API Server (`--serve`)**: Pure-stdlib HTTP server exposing OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`) with streaming/non-streaming tool calling (`<tool_call>` JSON + DeepSeek DSML) and prefix-matched session reuse;
@@ -18,7 +18,7 @@ The application provides:
 - **Headless / Stealth CLI Mode**: Non-interactive prompt execution (`deepseek-tui "prompt"`) with code-only extraction filters (`-c, --code`, `-1, --first`, `-l, --lang LANG`);
 - **Multi-Turn Session State**: Server-authoritative chat sessions, title tracking, parent message chaining, and a recent-chats drawer with pagination and deletion;
 - **Dependency-Free Markdown Renderer**: Built-in renderer supporting headings, styled spans, task lists, GFM tables, and fenced code blocks;
-- **Selectable Auth & Local Browser Login (`--login`, `--login-sso`)**: 3-mode auth screen (`Paste Token`, `Browser Login`, `Google / SSO`) persisted in `~/.config/deepseek.auth`, pure-Go Chromium CDP and Firefox WebDriver BiDi auto-capture with OS default-browser priority, salted SHA-256 `DS-XXXX-XXXX-XXXX` code verification on a DeepSeek-styled local `/complete` page, and an optional MV3 companion extension (`extension/`);
+- **Selectable Auth & Local Browser Login (`--login`, `--login-sso`)**: 3-mode auth screen (`Paste Token`, `Browser Login (Email/2FA)`, `Google / SSO`) persisted in `~/.config/deepseek.auth`, async TUI browser launch & verification, pure-Go Chromium CDP and Firefox WebDriver BiDi auto-capture with OS default-browser priority, salted SHA-256 `DS-XXXX-XXXX-XXXX` code verification on a DeepSeek-styled local `/complete` page, and an optional MV3 companion extension (`extension/`);
 - **Dedicated Test Suite**: Cleanly segregated `test/` package with extensive unit tests and end-to-end integration tests using isolated mock HTTP servers via `DEEPSEEK_BASE_URL`;
 - **Cross-Platform Releases**: Pre-built static binaries for Linux, macOS, and Windows across `amd64` and `arm64`.
 
@@ -32,7 +32,8 @@ Repository: `https://github.com/chriz-3656/deepseek-tui`
 
 - **Bubble Tea Architecture**: Clean Elm-architecture model/update/view loop.
 - **Alternate-Screen Viewport**:
-  - Header displays active title, status spinner, and mode badges (`[think]` and `[search]`).
+  - Embedded whale logo (`logo.go` / `logo_embed.go`) rendered as TrueColor half-block art on the empty chat welcome screen and tall auth screens, scaling/hiding cleanly on small terminals without overflow.
+  - Header displays active title, status spinner, and mode badges (`[think]` and `[search]`), clamped to terminal width.
   - Scrollable chat viewport with smooth scrolling and auto-scroll to bottom.
   - Single-line message input with command detection.
   - Status progression tracking every stage: session creation, PoW challenge acquisition, parallel solving progress, server waiting, and token streaming.
@@ -42,7 +43,7 @@ Repository: `https://github.com/chriz-3656/deepseek-tui`
   - `esc`: cancels active response generation immediately while streaming.
   - `ctrl+r`: toggles recent chats drawer.
   - `ctrl+n`: resets active conversation and starts a fresh session.
-  - `ctrl+t`: opens the 3-mode auth manager (`Paste Token`, `Browser Login`, `Google / SSO`, `ctrl+r` reveal/hide toggle).
+  - `ctrl+t`: opens the 3-mode auth manager (`Paste Token`, `Browser Login (Email/2FA)`, `Google / SSO`, `ctrl+r` reveal/hide toggle).
 - **Drag-and-Drop Auto-Formatting**:
   - Dragging and dropping a file from desktop or terminal file managers formats the input line into `/file <path> <optional prompt>`.
   - Automatically handles double quotes, single quotes, backslash-escapes, raw spaces, and `file://` URI schemes.
@@ -123,9 +124,9 @@ Implemented in `markdown.go`:
 
 Implemented across `auth_browser.go`, `clientenv.go`, `main.go`, and `extension/`:
 
-- **3-Mode Auth Selector**: `[ Paste Token ]`, `[ Browser Login ]`, and `[ Google / SSO ]` switchable in the TUI (`tab` / `shift+tab` / `ctrl+b` / `left` / `right`) and persisted to `~/.config/deepseek.auth` (`0600`) with `DEEPSEEK_AUTH_METHOD` override.
-- **Pure-Go Browser Automation (`Browser Login`)**: Detects the OS default browser (`xdg-settings`, LaunchServices, Windows `UserChoice`) and connects over loopback RFC 6455 WebSocket using either Chromium CDP (Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Arc, Thorium) or Firefox WebDriver BiDi (Firefox, Developer Edition/Nightly, LibreWolf, Waterfox, Zen).
-- **Completion-Only Security Code Handoff**: Captures `userToken` after confirming `https://chat.deepseek.com` outside `/sign_in` and `/login`, generates a 32-byte salt and `DS-XXXX-XXXX-XXXX` security code checked via `subtle.ConstantTimeCompare`, renders the DeepSeek-styled `/complete` copy-code page, and immediately shuts down the `127.0.0.1` HTTP server.
+- **3-Mode Auth Selector**: `[ Paste Token ]`, `[ Browser Login (Email/2FA) ]`, and `[ Google / SSO ]` switchable in the TUI (`tab` / `shift+tab` / `ctrl+b` / `left` / `right`) and persisted to `~/.config/deepseek.auth` (`0600`) with `DEEPSEEK_AUTH_METHOD` override; browser launch (`launchBrowserAuthCmd`) and code resolution (`resolveAuthCmd`) run asynchronously off the Bubble Tea `Update()` loop with `ensureSpinnerTick` duplicate-tick protection.
+- **Pure-Go Browser Automation (`Browser Login (Email/2FA)`)**: Detects the OS default browser (`xdg-settings`, LaunchServices, Windows `UserChoice`) and connects over loopback RFC 6455 WebSocket using either Chromium CDP (Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Arc, Thorium) or Firefox WebDriver BiDi (Firefox, Developer Edition/Nightly, LibreWolf, Waterfox, Zen).
+- **Completion-Only Security Code Handoff**: Captures `userToken` after confirming `https://chat.deepseek.com` outside `/sign_in` and `/login`, generates a 32-byte salt and `DS-XXXX-XXXX-XXXX` security code checked via `subtle.ConstantTimeCompare`, renders the DeepSeek-styled `/complete` copy-code page (with best-effort `DOMContentLoaded` auto-copy), and immediately shuts down the `127.0.0.1` HTTP server while keeping the browser open until verified.
 - **Standard Browser (`Google / SSO`) & Extension (`extension/`)**: Launches the default browser without debugging flags (`--login-sso`) so Google/Apple OAuth succeeds normally, pairing with a minimal MV3 companion extension (`manifest.json` supporting Chrome/Edge/Brave and Firefox 121+) or bookmarklet/snippet fallback.
 
 ---
@@ -134,6 +135,7 @@ Implemented across `auth_browser.go`, `clientenv.go`, `main.go`, and `extension/
 
 | Tag | Date | Highlights |
 | --- | --- | --- |
+| `v0.8.1` | 2026-12-10 | Embedded TrueColor half-block whale logo (`logo.go`/`logo.png`) on welcome/auth screens, async TUI browser launch & verification, `/complete` best-effort auto-copy, clarified `[ Browser Login (Email/2FA) ]` label, `ctrl+r` Recent Chats layout/overflow fix, and README screenshots (`assets/`) |
 | `v0.8.0` | 2026-12-09 | 3-mode auth screen (`Paste Token`, `Browser Login`, `Google / SSO`), pure-Go Chromium CDP & Firefox WebDriver BiDi auto-capture, salted SHA-256 `/complete` security-code flow, `--login`/`--login-sso`, and MV3 companion extension (`extension/`) |
 | `v0.7.0` | 2026-11-26 | Local OpenAI/Responses/Anthropic API server (`--serve`), streaming and non-streaming tool calling with DSML support, virtual model routing, session reuse, and HTTP 200 error-envelope detection |
 | `v0.6.0` | 2026-11-20 | File attachments (`/file/upload_file` PoW), terminal drag-and-drop auto-detection, reasoning & search toggles (`ctrl+d`, `ctrl+s`, `--think`, `--no-search`), stream cancellation (`esc`), markdown session export (`e`, `--export`), and dedicated `test/` suite |
@@ -149,6 +151,11 @@ Implemented across `auth_browser.go`, `clientenv.go`, `main.go`, and `extension/
 ---
 
 ## 4. Key fixes and evolutions
+
+### v0.8.1
+- **Embedded Half-Block Whale Logo**: Decoded `logo.png` once (`sync.Once`), auto-cropped to `alpha > 20`, downsampled via alpha-weighted area averaging, and rendered with coalesced TrueColor half-block cells (`logo.go`, `logo_embed.go`), adapting cleanly or hiding on compact terminals.
+- **Async TUI Auth & Auto-Copy**: Moved `LaunchBrowser` / `LaunchStandardBrowser` and `Resolve` off Bubble Tea's `Update()` loop (`launchBrowserAuthCmd`, `resolveAuthCmd`) with `ensureSpinnerTick` duplicate-tick prevention, added best-effort `DOMContentLoaded` clipboard auto-copy on `/complete`, and clarified `[ Browser Login (Email/2FA) ]` vs `[ Google / SSO ]` labels.
+- **Recent Chats Vertical Overflow Fix**: Fixed `recentPanelWith` / `sessionRowView` `innerWidth` padding math, clamped `recentFooter` / `recentHelpLine` / `headerView` to single lines, and enforced exact vertical budgeting in `recentLayout` across standard and tiny terminal sizes.
 
 ### v0.8.0
 - **Zero-DevTools Local Browser Login**: Added pure-Go RFC 6455 WebSocket CDP and WebDriver BiDi clients (`auth_browser.go`) with OS default-browser priority, post-login salted SHA-256 `DS-XXXX-XXXX-XXXX` verification, and DeepSeek-styled `/complete` UI.
@@ -213,8 +220,12 @@ Requests carry the following headers:
 ```
 deepseek-tui/
 ├── main.go                     # Entry point, TUI model/update/view, CLI flag parsing, stealth mode
+├── logo.go                     # Decoded logo.png auto-cropper and half-block ANSI renderer
+├── logo_embed.go               # Embedded logo.png asset (plus test/logo_init.go for test package)
+├── logo.png                    # Source DeepSeek whale logo (180x180 RGBA)
 ├── auth_browser.go             # Selectable auth preference, CDP/BiDi/SSO browser login, /complete server
 ├── extension/                  # Optional MV3 companion browser extension for Google / SSO mode
+├── assets/                     # README screenshots (tui.png, tuilogin.png)
 ├── server.go                   # --serve HTTP server, OpenAI Chat Completions, tool parser, session cache
 ├── server_protocols.go         # OpenAI Responses (/v1/responses) & Anthropic Messages (/v1/messages) adapters
 ├── api.go                      # HTTP client, PoW submission, SSE parser, file uploads, history export
@@ -338,4 +349,4 @@ deepseek-tui
 | `l` | — | Load more session pages |
 | `ctrl+c` | Quit application | Quit application |
 
-On the auth screen, `tab` / `shift+tab` / `ctrl+b` switches between `Paste Token`, `Browser Login`, and `Google / SSO`, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session.
+On the auth screen, `tab` / `shift+tab` / `ctrl+b` switches between `Paste Token`, `Browser Login (Email/2FA)`, and `Google / SSO`, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session.

@@ -6,6 +6,33 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
+### Added
+
+- Embedded DeepSeek whale logo (`logo.png`, `logo.go`, `logo_embed.go`) decoded
+  once and rendered as TrueColor half-block art on the empty chat welcome
+  screen and tall auth screens, automatically adapting and hiding on smaller
+  terminal sizes without overflow.
+- TUI and login screen screenshots (`assets/tui.png`, `assets/tuilogin.png`) in
+  `README.md`.
+
+### Changed
+
+- Async TUI browser launch and security-code verification (`launchBrowserAuthCmd`,
+  `resolveAuthCmd`) keep `esc`/`ctrl+c` immediately responsive with spinner
+  feedback and duplicate-tick prevention (`ensureSpinnerTick`).
+- Best-effort `DOMContentLoaded` auto-copy on `/complete` (`Copied!` feedback
+  while keeping the browser open until the code is verified).
+- Clarified `[ Browser Login (Email/2FA) ]` vs `[ Google / SSO ]` tab labels,
+  fitting cleanly on one line at 80 columns.
+
+### Fixed
+
+- `ctrl+r` Recent Chats vertical overflow (`recentPanelWith`, `sessionRowView`,
+  `recentFooter`, `recentHelpLine`, `headerView`) where row/header wrapping
+  pushed top chats off-screen.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added
@@ -147,7 +174,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   history was rewritten to purge the embedded identifier; older clones must be
   re-cloned.
 
-[Unreleased]: https://github.com/chriz-3656/deepseek-tui/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/chriz-3656/deepseek-tui/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/chriz-3656/deepseek-tui/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/chriz-3656/deepseek-tui/compare/v0.5.1...v0.6.0

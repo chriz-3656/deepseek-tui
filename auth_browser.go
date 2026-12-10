@@ -2738,7 +2738,7 @@ function setCopiedUI() {
   var btn = document.getElementById('copyBtn');
   var label = document.getElementById('copyLabel');
   btn.classList.add('copied');
-  label.textContent = 'Copied to clipboard!';
+  label.textContent = 'Copied!';
   setTimeout(function() {
     btn.classList.remove('copied');
     label.textContent = 'Copy Security Code';
@@ -2754,6 +2754,13 @@ function copyCode() {
   }
   fallbackCopy(code);
 }
+document.addEventListener('DOMContentLoaded', function() {
+  var el = document.getElementById('securityCode');
+  if (!el || !navigator.clipboard || !navigator.clipboard.writeText) {
+    return;
+  }
+  navigator.clipboard.writeText(el.textContent.trim()).then(setCopiedUI).catch(function() {});
+});
 function fallbackCopy(code) {
   var ta = document.createElement('textarea');
   ta.value = code;
