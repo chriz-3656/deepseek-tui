@@ -529,7 +529,9 @@ func TestBrowserAuthSessionCaptureCompleteAndResolve(t *testing.T) {
 		"#4D6BFE",
 		code,
 		"Copy Security Code",
-		"Copied to clipboard!",
+		"label.textContent = 'Copied!'",
+		"DOMContentLoaded",
+		"navigator.clipboard.writeText(el.textContent.trim()).then(setCopiedUI).catch(function() {})",
 		"127.0.0.1 memory and this local server is now shut down",
 	} {
 		if !strings.Contains(body, want) {

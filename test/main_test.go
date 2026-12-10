@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -575,15 +577,28 @@ func TestAuthMethodSelectorToggleAndPersistence(t *testing.T) {
 	m.configPath = filepath.Join(tmpHome, ".config", "deepseek.token")
 	m.authConfigPath = filepath.Join(tmpHome, ".config", "deepseek.auth")
 
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 28})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = updated.(*model)
 
 	if m.authMethod != authMethodPaste {
 		t.Fatalf("default authMethod = %q, want %q", m.authMethod, authMethodPaste)
 	}
 	view := m.View()
-	if !strings.Contains(view, "[ Paste Token ]") || !strings.Contains(view, "[ Browser Login ]") || !strings.Contains(view, "[ Google / SSO ]") {
-		t.Fatalf("auth selector missing tabs from view: %q", view)
+	for _, tabLabel := range []string{"[ Paste Token ]", "[ Browser Login (Email/2FA) ]", "[ Google / SSO ]"} {
+		if !strings.Contains(view, tabLabel) {
+			t.Fatalf("auth selector missing %q from view: %q", tabLabel, view)
+		}
+	}
+	// Verify all 3 tab labels fit on a single line at 80 columns.
+	foundSelectorLine := false
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "[ Paste Token ]") && strings.Contains(line, "[ Browser Login (Email/2FA) ]") && strings.Contains(line, "[ Google / SSO ]") {
+			foundSelectorLine = true
+			break
+		}
+	}
+	if !foundSelectorLine {
+		t.Fatalf("all 3 auth tabs did not fit on one line at 80 cols:\n%s", view)
 	}
 
 	// Tab cycles paste -> browser -> sso -> paste and persists preference.
@@ -592,8 +607,8 @@ func TestAuthMethodSelectorToggleAndPersistence(t *testing.T) {
 	if m.authMethod != authMethodBrowser {
 		t.Fatalf("after 1st tab authMethod = %q, want %q", m.authMethod, authMethodBrowser)
 	}
-	if view = m.View(); !strings.Contains(view, "Sign in to DeepSeek in your browser") {
-		t.Fatalf("browser prompt missing from view: %q", view)
+	if view = m.View(); !strings.Contains(view, "For DeepSeek email/phone & 2FA sign-in") {
+		t.Fatalf("browser prompt missing Email/2FA description from view: %q", view)
 	}
 	for _, forbidden := range []string{"localStorage", "DevTools", "bookmarklet"} {
 		if strings.Contains(view, forbidden) {
@@ -678,6 +693,41 @@ func TestAuthMethodSelectorToggleAndPersistence(t *testing.T) {
 	}
 }
 
+func runAuthBatchCmd(t *testing.T, cmd tea.Cmd) tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("expected non-nil tea.Cmd")
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		return msg
+	}
+	outCh := make(chan tea.Msg, len(batch))
+	for _, sub := range batch {
+		if sub == nil {
+			continue
+		}
+		go func(fn tea.Cmd) {
+			if m := fn(); m != nil {
+				outCh <- m
+			}
+		}(sub)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case res := <-outCh:
+			switch res.(type) {
+			case browserAuthLaunchMsg, browserAuthResolvedMsg, browserAuthEventMsg:
+				return res
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for async auth cmd result")
+		}
+	}
+}
+
 func TestAuthBrowserUnavailableAndLaunchError(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
@@ -707,11 +757,18 @@ func TestAuthBrowserUnavailableAndLaunchError(t *testing.T) {
 	m = updated.(*model)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(*model)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, launchCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
 
-	if m.authSession != nil {
-		t.Fatal("expected nil authSession when no supported browser is found")
+	if !m.authLaunching || m.authSession == nil {
+		t.Fatalf("expected async launch start: authLaunching=%v session=%v", m.authLaunching, m.authSession)
+	}
+	launchMsg := runAuthBatchCmd(t, launchCmd)
+	updated, _ = m.Update(launchMsg)
+	m = updated.(*model)
+
+	if m.authLaunching || m.authSession != nil {
+		t.Fatalf("expected nil authSession and authLaunching=false when no browser found: launching=%v session=%v", m.authLaunching, m.authSession)
 	}
 	if !strings.Contains(m.authError, errNoSupportedBrowser.Error()) {
 		t.Fatalf("expected errNoSupportedBrowser, got %q", m.authError)
@@ -725,10 +782,13 @@ func TestAuthBrowserUnavailableAndLaunchError(t *testing.T) {
 	launchChromiumBrowser = func(ctx context.Context, bin, targetURL string) (*chromiumProcess, error) {
 		return nil, errors.New("spawn failed")
 	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, launchCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
-	if m.authSession != nil || !strings.Contains(m.authError, "spawn failed") {
-		t.Fatalf("expected spawn failed error and nil session, authSession=%v authError=%q", m.authSession, m.authError)
+	launchMsg = runAuthBatchCmd(t, launchCmd)
+	updated, _ = m.Update(launchMsg)
+	m = updated.(*model)
+	if m.authLaunching || m.authSession != nil || !strings.Contains(m.authError, "spawn failed") {
+		t.Fatalf("expected spawn failed error and nil session, launching=%v authSession=%v authError=%q", m.authLaunching, m.authSession, m.authError)
 	}
 }
 
@@ -897,11 +957,29 @@ func TestAuthTUI_CDPFlowAndCleanup(t *testing.T) {
 	m = updated.(*model)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = updated.(*model)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, launchCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
 
-	if m.authSession == nil {
-		t.Fatal("expected active authSession")
+	if m.authSession == nil || !m.authLaunching {
+		t.Fatalf("expected active authSession and authLaunching=true, got session=%v launching=%v", m.authSession, m.authLaunching)
+	}
+	launchingView := m.View()
+	if !strings.Contains(launchingView, "Opening browser…") {
+		t.Fatalf("launching view missing Opening browser spinner text: %q", launchingView)
+	}
+	// Duplicate enter while launching is ignored.
+	updated, dupCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	if dupCmd != nil {
+		t.Fatal("expected nil cmd on duplicate enter while authLaunching")
+	}
+
+	// Execute async launch cmd and feed browserAuthLaunchMsg.
+	launchMsg := runAuthBatchCmd(t, launchCmd)
+	updated, waitCmd := m.Update(launchMsg)
+	m = updated.(*model)
+	if m.authLaunching || waitCmd == nil {
+		t.Fatalf("expected authLaunching=false and waitForBrowserAuth cmd, got launching=%v cmd=%v", m.authLaunching, waitCmd)
 	}
 
 	// authView() must not mutate m.authInput.Width.
@@ -915,7 +993,7 @@ func TestAuthTUI_CDPFlowAndCleanup(t *testing.T) {
 	}
 
 	// waitForBrowserAuth emits browserAuthEventMsg{captured: true} once CDP captures token.
-	authEventMsg := waitForBrowserAuth(m.authSession)()
+	authEventMsg := waitCmd()
 	updated, doneCmd := m.Update(authEventMsg)
 	m = updated.(*model)
 	if m.status != "login confirmed — enter security code" {
@@ -938,9 +1016,10 @@ func TestAuthTUI_CDPFlowAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /complete: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
-	// Empty submit after capture prompts for security code; non-code and wrong code are rejected.
+	// Empty submit after capture prompts for security code; non-code and wrong code are rejected asynchronously.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
 	if !strings.Contains(m.authError, "security code") {
@@ -948,20 +1027,38 @@ func TestAuthTUI_CDPFlowAndCleanup(t *testing.T) {
 	}
 
 	m.authInput.SetValue("not-a-code-direct-token")
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, verifyCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
-	if !m.authMode || !strings.Contains(m.authError, "invalid security code") {
-		t.Fatalf("expected invalid security code after capture, authMode=%v authError=%q", m.authMode, m.authError)
+	if !m.authVerifying {
+		t.Fatal("expected authVerifying=true on submit")
+	}
+	if verifyView := m.View(); !strings.Contains(verifyView, "Verifying code…") {
+		t.Fatalf("verifying view missing Verifying code text: %q", verifyView)
+	}
+	// Duplicate enter while verifying is ignored.
+	updated, dupVerifyCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	if dupVerifyCmd != nil {
+		t.Fatal("expected nil cmd on duplicate enter while authVerifying")
+	}
+	resolvedErrMsg := runAuthBatchCmd(t, verifyCmd)
+	updated, _ = m.Update(resolvedErrMsg)
+	m = updated.(*model)
+	if m.authVerifying || !m.authMode || !strings.Contains(m.authError, "invalid security code") {
+		t.Fatalf("expected invalid security code after capture, verifying=%v authMode=%v authError=%q", m.authVerifying, m.authMode, m.authError)
 	}
 
-	// Correct security code completes auth, closes browser, and removes temp profile.
+	// Correct security code completes auth asynchronously, closes browser, and removes temp profile.
 	sess := m.authSession
 	m.authInput.SetValue("  " + strings.ToLower(sess.SecurityCode()) + "  ")
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, verifyCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	resolvedOKMsg := runAuthBatchCmd(t, verifyCmd)
+	updated, _ = m.Update(resolvedOKMsg)
 	m = updated.(*model)
 
-	if m.authMode || m.authSession != nil || m.token != "tui-cdp-token" {
-		t.Fatalf("TUI CDP auth did not complete: authMode=%v token=%q", m.authMode, m.token)
+	if m.authVerifying || m.authMode || m.authSession != nil || m.token != "tui-cdp-token" {
+		t.Fatalf("TUI CDP auth did not complete: verifying=%v authMode=%v token=%q", m.authVerifying, m.authMode, m.token)
 	}
 	select {
 	case <-procClosed:
@@ -1002,14 +1099,18 @@ func TestAuthTUI_CDPFlowAndCleanup(t *testing.T) {
 
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
 	m = updated.(*model)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, launchCmd2 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
 	if m.authSession == nil {
 		t.Fatal("expected second CDP session")
 	}
-	sess2 := m.authSession
+	updated, waitCmd2 := m.Update(runAuthBatchCmd(t, launchCmd2))
+	m = updated.(*model)
+	if m.authSession == nil || waitCmd2 == nil {
+		t.Fatal("expected active session and wait cmd")
+	}
 	closeOnce2.Do(func() { close(waitCh2) })
-	closedEvent := waitForBrowserAuth(sess2)()
+	closedEvent := waitCmd2()
 	updated, _ = m.Update(closedEvent)
 	m = updated.(*model)
 	if m.authSession != nil || m.status != "browser login ended" || !strings.Contains(m.authError, "browser closed before sign-in completed") {
@@ -1049,11 +1150,18 @@ func TestAuthTUI_SSOFlowAndCleanup(t *testing.T) {
 	if m.authMethod != authMethodSSO {
 		t.Fatalf("authMethod = %q, want %q", m.authMethod, authMethodSSO)
 	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, launchCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(*model)
 
-	if m.authSession == nil || !m.authSession.IsSSO() || m.authLocalURL == "" {
-		t.Fatalf("expected active SSO session, session=%v localURL=%q", m.authSession, m.authLocalURL)
+	if m.authSession == nil || !m.authLaunching || m.authLocalURL == "" {
+		t.Fatalf("expected async SSO launch start, session=%v launching=%v localURL=%q", m.authSession, m.authLaunching, m.authLocalURL)
+	}
+	launchMsg := runAuthBatchCmd(t, launchCmd)
+	updated, waitCmd := m.Update(launchMsg)
+	m = updated.(*model)
+
+	if m.authLaunching || !m.authSession.IsSSO() || waitCmd == nil {
+		t.Fatalf("expected active SSO session after launchMsg, launching=%v isSSO=%v cmd=%v", m.authLaunching, m.authSession.IsSSO(), waitCmd)
 	}
 	if len(opened) != 1 || opened[0] != m.authLocalURL {
 		t.Fatalf("opened URLs = %v, want [%s]", opened, m.authLocalURL)
@@ -1099,7 +1207,7 @@ func TestAuthTUI_SSOFlowAndCleanup(t *testing.T) {
 	}
 
 	// Live TUI update via waitForBrowserAuth.
-	evMsg := waitForBrowserAuth(sess)()
+	evMsg := waitCmd()
 	updated, _ = m.Update(evMsg)
 	m = updated.(*model)
 	if m.status != "login confirmed — enter security code" {
@@ -1114,6 +1222,7 @@ func TestAuthTUI_SSOFlowAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /complete: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, compResp.Body)
 	compResp.Body.Close()
 	select {
 	case <-sess.HTTPDone():
@@ -1121,17 +1230,21 @@ func TestAuthTUI_SSOFlowAndCleanup(t *testing.T) {
 		t.Fatal("HTTP server did not shut down after /complete")
 	}
 
-	// Non-code and wrong code are rejected after capture.
+	// Non-code and wrong code are rejected asynchronously after capture.
 	m.authInput.SetValue("bypass-attempt")
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, verifyCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	updated, _ = m.Update(runAuthBatchCmd(t, verifyCmd))
 	m = updated.(*model)
 	if !m.authMode || !strings.Contains(m.authError, "invalid security code") {
 		t.Fatalf("expected invalid security code, authMode=%v authError=%q", m.authMode, m.authError)
 	}
 
-	// Matching code completes auth and saves token.
+	// Matching code completes auth asynchronously and saves token.
 	m.authInput.SetValue("  " + strings.ToLower(sess.SecurityCode()) + "  ")
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, verifyCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	updated, _ = m.Update(runAuthBatchCmd(t, verifyCmd))
 	m = updated.(*model)
 	if m.authMode || m.authSession != nil || m.token != "tui-sso-token" {
 		t.Fatalf("SSO auth did not complete: authMode=%v token=%q", m.authMode, m.token)
@@ -1171,5 +1284,380 @@ func TestAuthTUI_SSOFlowAndCleanup(t *testing.T) {
 	m2 = updated.(*model)
 	if !s2.IsClosed() || m2.authSession != nil || cmd == nil {
 		t.Fatal("ctrl+c did not close SSO session and quit")
+	}
+}
+
+func TestAuthTUI_AsyncLaunchCancelAndStaleMessages(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("DEEPSEEK_AUTH_METHOD", "")
+
+	origOpen := openBrowser
+	openBrowser = func(rawURL string) error { return errors.New("no browser") }
+	defer func() { openBrowser = origOpen }()
+
+	m := newModel("")
+	m.configPath = filepath.Join(tmpDir, "deepseek.token")
+	m.authConfigPath = filepath.Join(tmpDir, "deepseek.auth")
+	defer m.closeAuthSession()
+
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 90, Height: 28})
+	m = updated.(*model)
+	m.setAuthMethod(authMethodSSO)
+
+	// Start SSO launch, then immediately press esc before browserAuthLaunchMsg arrives.
+	updated, launchCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	if !m.authLaunching || m.authSession == nil {
+		t.Fatal("expected authLaunching=true")
+	}
+	if !m.spinnerActive {
+		t.Fatal("expected spinnerActive=true")
+	}
+	// ensureSpinnerTick should not emit a second spinner tick once active.
+	if dupTick := m.ensureSpinnerTick(); dupTick != nil {
+		t.Fatal("ensureSpinnerTick emitted duplicate tick when spinnerActive=true")
+	}
+
+	canceledSess := m.authSession
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(*model)
+	if m.authLaunching || m.authSession != nil || !canceledSess.IsClosed() {
+		t.Fatalf("esc during launch did not cancel cleanly: launching=%v sess=%v closed=%v", m.authLaunching, m.authSession, canceledSess.IsClosed())
+	}
+
+	// Late browserAuthLaunchMsg for canceled session is ignored and closes any stale session.
+	launchMsg := runAuthBatchCmd(t, launchCmd)
+	updated, _ = m.Update(launchMsg)
+	m = updated.(*model)
+	if m.authSession != nil || m.authLaunching || m.authError != "" {
+		t.Fatalf("stale launchMsg mutated model: session=%v launching=%v err=%q", m.authSession, m.authLaunching, m.authError)
+	}
+
+	staleSess, err := startBrowserAuthSession(time.Minute)
+	if err != nil {
+		t.Fatalf("startBrowserAuthSession: %v", err)
+	}
+	updated, _ = m.Update(browserAuthLaunchMsg{session: staleSess, isSSO: true})
+	m = updated.(*model)
+	if !staleSess.IsClosed() {
+		t.Fatal("stale session in browserAuthLaunchMsg was not closed")
+	}
+
+	// Stale browserAuthResolvedMsg after esc during authVerifying is ignored.
+	updated, launchCmd2 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	updated, _ = m.Update(runAuthBatchCmd(t, launchCmd2))
+	m = updated.(*model)
+	activeSess := m.authSession
+
+	// Open-browser failure in SSO mode keeps session active with manual URL hint.
+	if activeSess == nil || !strings.Contains(m.authError, "could not open browser automatically") {
+		t.Fatalf("expected manual URL hint on SSO open error, session=%v err=%q", activeSess, m.authError)
+	}
+
+	m.authInput.SetValue("fallback-tok")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(*model)
+	if !m.authVerifying {
+		t.Fatal("expected authVerifying=true")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(*model)
+	if m.authVerifying || m.authSession != nil || !activeSess.IsClosed() {
+		t.Fatal("esc during authVerifying did not cancel cleanly")
+	}
+	updated, _ = m.Update(browserAuthResolvedMsg{session: activeSess, token: "should-ignore"})
+	m = updated.(*model)
+	if !m.authMode || m.token != "" {
+		t.Fatalf("stale browserAuthResolvedMsg completed auth unexpectedly: authMode=%v token=%q", m.authMode, m.token)
+	}
+}
+
+func TestRecentChatsLayoutFitsTerminalHeightAndNoRowWrapping(t *testing.T) {
+	sessions := make([]SessionInfo, 30)
+	now := float64(time.Now().Unix())
+	for i := range sessions {
+		sessions[i] = SessionInfo{
+			ID:        fmt.Sprintf("sess-%02d", i+1),
+			Title:     fmt.Sprintf("Chat %02d — very long conversation title about architecture, debugging, and layout overflow checks", i+1),
+			Pinned:    i == 0,
+			UpdatedAt: flexFloat64(now - float64(i*3600)),
+		}
+	}
+
+	sizes := []struct {
+		name string
+		w, h int
+	}{
+		{"standard-80x24", 80, 24},
+		{"wide-100x30", 100, 30},
+		{"compact-60x16", 60, 16},
+		{"narrow-40x12", 40, 12},
+		{"tiny-36x9", 36, 9},
+	}
+
+	for _, sz := range sizes {
+		t.Run(sz.name, func(t *testing.T) {
+			m := newModel("test-token")
+			m.sessionID = "sess-02"
+			m.chatTitle = "A very long current chat title that could otherwise wrap the header bar"
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+			m = updated.(*model)
+
+			m.recentOpen = true
+			m.sessions = sessions
+			m.sessionIndex = 0
+			m.sessionsHasMore = true
+			m.status = "loading chats with a very long status message"
+
+			checkState := func(label string) {
+				t.Helper()
+				_, _, innerWidth, _, _, _, _, _ := m.recentLayout()
+
+				header := m.headerView(m.status, true)
+				if h := lipgloss.Height(header); h != 1 {
+					t.Fatalf("%s (%s): header wrapped to %d lines: %q", sz.name, label, h, header)
+				}
+				help := m.recentHelpLine()
+				if h := lipgloss.Height(help); h != 1 {
+					t.Fatalf("%s (%s): help line wrapped to %d lines: %q", sz.name, label, h, help)
+				}
+
+				for i := range m.sessions[:min(5, len(m.sessions))] {
+					row := m.sessionRowView(m.sessions[i], i == m.sessionIndex, innerWidth)
+					if strings.Contains(row, "\n") {
+						t.Fatalf("%s (%s): row %d contains newline: %q", sz.name, label, i, row)
+					}
+					if w := lipgloss.Width(row); w > innerWidth {
+						t.Fatalf("%s (%s): row %d width=%d exceeds innerWidth=%d", sz.name, label, i, w, innerWidth)
+					}
+				}
+
+				footer := m.recentFooter(innerWidth)
+				if strings.Contains(footer, "\n") {
+					t.Fatalf("%s (%s): footer contains newline: %q", sz.name, label, footer)
+				}
+				if w := lipgloss.Width(footer); w > innerWidth {
+					t.Fatalf("%s (%s): footer width=%d exceeds innerWidth=%d", sz.name, label, w, innerWidth)
+				}
+
+				view := m.View()
+				if vh := lipgloss.Height(view); vh > sz.h {
+					t.Fatalf("%s (%s): recentView height=%d exceeds terminal height=%d\n%s", sz.name, label, vh, sz.h, view)
+				}
+				if !strings.Contains(view, "Recent chats") {
+					t.Fatalf("%s (%s): Recent chats header missing from view:\n%s", sz.name, label, view)
+				}
+			}
+
+			checkState("hasMore")
+
+			m.sessionsHasMore = false
+			m.deleteConfirm = true
+			checkState("deleteConfirm")
+
+			m.deleteConfirm = false
+			m.sessionsError = "network error: failed to fetch sessions because of a long error description"
+			checkState("sessionsError")
+
+			m.sessionsError = ""
+			m.recentNotice = "exported very-long-session-filename-for-chat-history.md"
+			checkState("recentNotice")
+
+			m.recentNotice = ""
+			m.sessionsLoading = true
+			checkState("refreshing")
+		})
+	}
+}
+
+func TestRecentChatsScrollKeepsTopVisible(t *testing.T) {
+	m := newModel("test-token")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*model)
+
+	sessions := make([]SessionInfo, 25)
+	for i := range sessions {
+		sessions[i] = SessionInfo{
+			ID:        fmt.Sprintf("s-%02d", i+1),
+			Title:     fmt.Sprintf("UniqueChat %02d", i+1),
+			UpdatedAt: flexFloat64(1782740000 - float64(i*60)),
+		}
+	}
+	m.recentOpen = true
+	m.sessions = sessions
+	m.sessionIndex = 0
+
+	rows := m.recentRows()
+	if rows < 1 || rows >= len(sessions) {
+		t.Fatalf("unexpected rows=%d for 80x24 with %d sessions", rows, len(sessions))
+	}
+
+	topView := m.View()
+	if lipgloss.Height(topView) > 24 {
+		t.Fatalf("top view height=%d > 24", lipgloss.Height(topView))
+	}
+	if !strings.Contains(topView, "Recent chats") || !strings.Contains(topView, "UniqueChat 01") {
+		t.Fatalf("top view missing header or UniqueChat 01:\n%s", topView)
+	}
+
+	// Scroll to the bottom via end key.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	m = updated.(*model)
+	if m.sessionIndex != len(sessions)-1 {
+		t.Fatalf("end key sessionIndex = %d, want %d", m.sessionIndex, len(sessions)-1)
+	}
+	bottomView := m.View()
+	if lipgloss.Height(bottomView) > 24 {
+		t.Fatalf("bottom view height=%d > 24", lipgloss.Height(bottomView))
+	}
+	if !strings.Contains(bottomView, "Recent chats") || !strings.Contains(bottomView, "UniqueChat 25") {
+		t.Fatalf("bottom view missing header or UniqueChat 25:\n%s", bottomView)
+	}
+	if strings.Contains(bottomView, "UniqueChat 01") {
+		t.Fatalf("UniqueChat 01 should have scrolled out of view at bottom:\n%s", bottomView)
+	}
+
+	// Scroll back up via pgup and home; top chat and header must both be visible.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	m = updated.(*model)
+	if m.sessionIndex >= len(sessions)-1 {
+		t.Fatalf("pgup did not move selection up: %d", m.sessionIndex)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	m = updated.(*model)
+	if m.sessionIndex != 0 {
+		t.Fatalf("home key sessionIndex = %d, want 0", m.sessionIndex)
+	}
+	backTopView := m.View()
+	if lipgloss.Height(backTopView) > 24 {
+		t.Fatalf("back-to-top view height=%d > 24", lipgloss.Height(backTopView))
+	}
+	if !strings.Contains(backTopView, "Recent chats") || !strings.Contains(backTopView, "UniqueChat 01") {
+		t.Fatalf("back-to-top view missing header or UniqueChat 01:\n%s", backTopView)
+	}
+}
+
+func TestLogoDecodeCropAndRender(t *testing.T) {
+	src := loadCroppedLogo()
+	if src.width <= 0 || src.height <= 0 {
+		t.Fatalf("expected non-empty decoded logo, got %dx%d", src.width, src.height)
+	}
+	if src.width >= 180 || src.height >= 180 {
+		t.Fatalf("expected auto-crop smaller than 180x180, got %dx%d", src.width, src.height)
+	}
+
+	if got := renderLogo(7, 4); got != "" {
+		t.Fatalf("expected empty logo when maxCols < 8, got %q", got)
+	}
+	if got := renderLogo(8, 3); got != "" {
+		t.Fatalf("expected empty logo when maxRows < 4, got %q", got)
+	}
+
+	for _, bounds := range [][2]int{{24, 9}, {18, 7}, {10, 4}} {
+		maxCols, maxRows := bounds[0], bounds[1]
+		out := renderLogo(maxCols, maxRows)
+		if out == "" {
+			t.Fatalf("renderLogo(%d, %d) returned empty", maxCols, maxRows)
+		}
+		if !strings.ContainsAny(out, "▀▄█") {
+			t.Fatalf("renderLogo(%d, %d) missing half-block glyphs: %q", maxCols, maxRows, out)
+		}
+		if w := lipgloss.Width(out); w > maxCols {
+			t.Fatalf("renderLogo(%d, %d) width=%d exceeds maxCols", maxCols, maxRows, w)
+		}
+		if h := lipgloss.Height(out); h > maxRows {
+			t.Fatalf("renderLogo(%d, %d) height=%d exceeds maxRows", maxCols, maxRows, h)
+		}
+		lines := strings.Split(out, "\n")
+		if strings.TrimSpace(lines[0]) == "" || strings.TrimSpace(lines[len(lines)-1]) == "" {
+			t.Fatalf("renderLogo(%d, %d) has blank leading/trailing row", maxCols, maxRows)
+		}
+		// Cache returns identical string.
+		if cached := renderLogo(maxCols, maxRows); cached != out {
+			t.Fatalf("renderLogo(%d, %d) cache mismatch", maxCols, maxRows)
+		}
+	}
+}
+
+func TestWelcomeAndAuthLogoPlacement(t *testing.T) {
+	// Empty chat welcome screen shows centered logo when viewport >= 28x10.
+	m := newModel("test-token")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(*model)
+	view80 := m.View()
+	if lipgloss.Height(view80) > 24 {
+		t.Fatalf("welcome 80x24 height=%d > 24", lipgloss.Height(view80))
+	}
+	if !strings.ContainsAny(view80, "▀▄█") {
+		t.Fatalf("welcome 80x24 missing logo:\n%s", view80)
+	}
+	for _, want := range []string{"◆ deepseek-tui", "DeepSeek chat in your terminal.", "Type a message or /file <path> <prompt> and press enter."} {
+		if !strings.Contains(view80, want) {
+			t.Fatalf("welcome 80x24 missing %q", want)
+		}
+	}
+
+	// Scaled-down welcome logo on 32x15 fits without overflow.
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 32, Height: 15})
+	m = updated.(*model)
+	view32 := m.View()
+	if lipgloss.Height(view32) > 15 {
+		t.Fatalf("welcome 32x15 height=%d > 15", lipgloss.Height(view32))
+	}
+	if !strings.ContainsAny(view32, "▀▄█") {
+		t.Fatalf("welcome 32x15 missing scaled logo:\n%s", view32)
+	}
+
+	// Below height/width thresholds falls back to compact text-only empty state.
+	for _, sz := range [][2]int{{80, 12}, {26, 24}} {
+		updated, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m = updated.(*model)
+		compact := m.View()
+		if lipgloss.Height(compact) > sz[1] {
+			t.Fatalf("compact %dx%d height=%d > %d", sz[0], sz[1], lipgloss.Height(compact), sz[1])
+		}
+		if strings.ContainsAny(compact, "▀▄█") {
+			t.Fatalf("compact %dx%d should hide logo:\n%s", sz[0], sz[1], compact)
+		}
+		if !strings.Contains(compact, "DeepSeek chat") {
+			t.Fatalf("compact %dx%d missing welcome text:\n%s", sz[0], sz[1], compact)
+		}
+	}
+
+	// Auth screen hides logo on short terminals (80x20) and shows compact logo when room allows (80x24).
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DEEPSEEK_AUTH_METHOD", "paste")
+	am := newModel("")
+	updated, _ = am.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	am = updated.(*model)
+	auth20 := am.View()
+	if lipgloss.Height(auth20) > 20 {
+		t.Fatalf("auth 80x20 height=%d > 20", lipgloss.Height(auth20))
+	}
+	if strings.ContainsAny(auth20, "▀▄█") {
+		t.Fatalf("auth 80x20 should hide logo so box fits cleanly:\n%s", auth20)
+	}
+
+	updated, _ = am.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	am = updated.(*model)
+	auth24 := am.View()
+	if lipgloss.Height(auth24) > 24 {
+		t.Fatalf("auth 80x24 height=%d > 24", lipgloss.Height(auth24))
+	}
+	if !strings.ContainsAny(auth24, "▀▄█") || !strings.Contains(auth24, "Connect to DeepSeek") {
+		t.Fatalf("auth 80x24 missing logo or panel:\n%s", auth24)
+	}
+
+	// Narrow tall terminal hides auth logo cleanly.
+	updated, _ = am.Update(tea.WindowSizeMsg{Width: 28, Height: 32})
+	am = updated.(*model)
+	authNarrow := am.View()
+	if lipgloss.Height(authNarrow) > 32 {
+		t.Fatalf("auth 28x32 height=%d > 32", lipgloss.Height(authNarrow))
+	}
+	if strings.ContainsAny(authNarrow, "▀▄█") {
+		t.Fatalf("auth 28x32 should hide logo when width < 30:\n%s", authNarrow)
 	}
 }

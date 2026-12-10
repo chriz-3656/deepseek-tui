@@ -20,6 +20,12 @@ enter send · ctrl+d think · ctrl+s search · ctrl+r chats · ctrl+n new · ctr
 ```
 [![Architecture diagram of chriz-3656/deepseek-tui](https://gitdiagram.com/chriz-3656/deepseek-tui/diagram.png)](https://gitdiagram.com/chriz-3656/deepseek-tui?utm_source=readme&utm_medium=picture)
 
+## Screenshots
+
+| Welcome screen | Login screen (3 auth modes) |
+| :---: | :---: |
+| ![deepseek-tui welcome screen](assets/tui.png) | ![deepseek-tui login screen](assets/tuilogin.png) |
+
 ## Features
 
 - Bubble Tea TUI: header status, scrollable chat history, streaming output,
@@ -50,7 +56,7 @@ enter send · ctrl+d think · ctrl+s search · ctrl+r chats · ctrl+n new · ctr
 - Token discovery from `DEEPSEEK_TOKEN`, then `~/.config/deepseek.token`, with
   a `--token` bypass, `--login` / `--login-sso` CLI commands, and a 3-mode
   in-TUI auth screen supporting **Paste Token** (typing & bracketed paste),
-  100% local `127.0.0.1` **Browser Login** (Chromium CDP & Firefox WebDriver
+  100% local `127.0.0.1` **Browser Login (Email/2FA)** (Chromium CDP & Firefox WebDriver
   BiDi), and **Google / SSO** (standard browser + optional `extension/`
   companion).
 - Tolerant response decoding: flat `{"id": ...}` and the production
@@ -238,7 +244,7 @@ The app reads the token in this order:
 4. The auth screen inside the TUI (or `deepseek-tui --login` from the CLI).
 
 The TUI auth screen has a 3-option selector at the top (**`[ Paste Token ]`**,
-**`[ Browser Login ]`**, and **`[ Google / SSO ]`**), switchable with `tab`
+**`[ Browser Login (Email/2FA) ]`**, and **`[ Google / SSO ]`**), switchable with `tab`
 (or `shift+tab`, `ctrl+b`, or `left`/`right` when the input is empty). Your
 choice is remembered in `~/.config/deepseek.auth` (mode `0600`) and can be
 overridden with `DEEPSEEK_AUTH_METHOD=paste|browser|sso` (default: `paste`).
@@ -260,7 +266,7 @@ Best for email/phone, password, 2FA, and Turnstile/CAPTCHA sign-ins without
 sending credentials or tokens to any external server and without opening
 DevTools (for Google/Apple OAuth, use **Option C: `Google / SSO`** below):
 
-1. Select **`[ Browser Login ]`** in the TUI and press `enter`, or run:
+1. Select **`[ Browser Login (Email/2FA) ]`** in the TUI and press `enter`, or run:
 
    ```bash
    ./deepseek-tui --login
@@ -353,7 +359,7 @@ Inside recent chats: `e` exports the chat to a local `./<title>.md` Markdown fil
 
 Attaching files: drag and drop any file directly into the terminal window, or type `/file <path> <optional prompt>` to upload and attach a local document to your message.
 
-On the auth screen, `tab` (or `shift+tab`, `ctrl+b`) switches between **Paste Token**, **Browser Login**, and **Google / SSO**, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session (or returns to chat if already signed in).
+On the auth screen, `tab` (or `shift+tab`, `ctrl+b`) switches between **Paste Token**, **Browser Login (Email/2FA)**, and **Google / SSO**, `ctrl+r` toggles masked input, `ctrl+o` reopens the local SSO page when active, and `esc` cancels an active browser login session (or returns to chat if already signed in).
 
 ## API flow
 
@@ -442,6 +448,10 @@ a40318e6b7af56bf27cf_1790959021012_58595
 
 ```
 main.go             Bubble Tea model/update/view, auth, CLI mode, entry point
+logo.go             decoded logo.png auto-cropper and half-block ANSI renderer
+logo_embed.go       embedded logo.png asset (plus test/logo_init.go for test package)
+logo.png            source DeepSeek whale logo (180x180 RGBA)
+assets/             README screenshots (tui.png, tuilogin.png)
 auth_browser.go     selectable auth preference, CDP/BiDi/SSO browser login, /complete server
 extension/          optional MV3 companion extension for Google / SSO mode
 server.go           --serve HTTP server, OpenAI Chat Completions, tool parser, session cache

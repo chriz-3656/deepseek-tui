@@ -138,6 +138,19 @@ type browserAuthEventMsg struct {
 	closed   bool
 }
 
+type browserAuthLaunchMsg struct {
+	session *browserAuthSession
+	isSSO   bool
+	err     error
+}
+
+type browserAuthResolvedMsg struct {
+	session *browserAuthSession
+	token   string
+	matched bool
+	err     error
+}
+
 type model struct {
 	token      string
 	client     *APIClient
@@ -155,6 +168,9 @@ type model struct {
 	authConfigPath string
 	authSession    *browserAuthSession
 	authLocalURL   string
+	authLaunching  bool
+	authVerifying  bool
+	spinnerActive  bool
 
 	messages  []chatMessage
 	sessionID string
@@ -217,6 +233,7 @@ func newModel(token string) *model {
 		input:           input,
 		authInput:       authInput,
 		spinner:         spin,
+		spinnerActive:   true,
 		status:          "ready",
 		statusLevel:     statusIdle,
 		authMode:        token == "",
@@ -371,9 +388,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case spinner.TickMsg:
-		if !m.streaming && !m.sessionsLoading && !m.historyLoading && !m.deleting {
+		if !m.streaming && !m.sessionsLoading && !m.historyLoading && !m.deleting && !m.authLaunching && !m.authVerifying {
+			m.spinnerActive = false
 			return m, nil
 		}
+		m.spinnerActive = true
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
@@ -397,6 +416,52 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.recentNotice = "exported " + filepath.Base(msg.path)
 		}
 		return m, nil
+
+	case browserAuthLaunchMsg:
+		if !m.authMode || m.authSession == nil || msg.session != m.authSession {
+			if msg.session != nil && msg.session != m.authSession {
+				msg.session.Close()
+			}
+			return m, nil
+		}
+		m.authLaunching = false
+		if msg.err != nil {
+			if !msg.isSSO {
+				m.closeAuthSession()
+				m.configureAuthInput()
+				m.authError = msg.err.Error()
+				m.status = "browser login unavailable"
+				m.statusLevel = statusError
+				return m, nil
+			}
+			m.configureAuthInput()
+			m.authError = "could not open browser automatically — open " + msg.session.URL() + " manually"
+			m.status = "waiting for browser sign-in"
+			m.statusLevel = statusWorking
+			return m, waitForBrowserAuth(msg.session)
+		}
+		m.authError = ""
+		m.configureAuthInput()
+		m.status = "waiting for browser sign-in"
+		m.statusLevel = statusWorking
+		return m, waitForBrowserAuth(msg.session)
+
+	case browserAuthResolvedMsg:
+		if !m.authMode || m.authSession == nil || msg.session != m.authSession {
+			return m, nil
+		}
+		m.authVerifying = false
+		if msg.err != nil {
+			if errors.Is(msg.err, errBrowserAuthExpired) {
+				m.closeAuthSession()
+				m.configureAuthInput()
+			}
+			m.authError = msg.err.Error()
+			m.status = "token required"
+			m.statusLevel = statusWorking
+			return m, nil
+		}
+		return m.completeAuth(msg.token)
 
 	case browserAuthEventMsg:
 		if m.authSession == nil || msg.session != m.authSession {
@@ -464,28 +529,59 @@ func (m *model) View() string {
 }
 
 func (m *model) headerView(status string, showSpinner bool) string {
-	left := titleStyle.Render("◆ deepseek-tui")
-	if m.chatTitle != "" {
-		titleWidth := max(6, min(40, m.width/2))
-		left += helpStyle.Render(" · " + truncateText(m.chatTitle, titleWidth))
-	}
-	var modes []string
-	if m.thinkingEnabled {
-		modes = append(modes, readyStyle.Render("[think]"))
-	} else {
-		modes = append(modes, helpStyle.Render("[think:off]"))
-	}
-	if m.searchEnabled {
-		modes = append(modes, readyStyle.Render("[search]"))
-	} else {
-		modes = append(modes, helpStyle.Render("[search:off]"))
-	}
-	left += " " + strings.Join(modes, " ")
-
+	status = sanitizeText(strings.ReplaceAll(status, "\n", " "))
+	spinPrefix := ""
 	if showSpinner {
-		status = m.spinner.View() + " " + status
+		spinPrefix = m.spinner.View() + " "
 	}
-	right := m.statusStyle().Render(status)
+
+	maxRight := max(8, m.width/2)
+	if m.width > 0 {
+		status = truncateText(status, max(1, maxRight-lipgloss.Width(spinPrefix)))
+	}
+	right := m.statusStyle().Render(spinPrefix + status)
+
+	buildLeft := func(includeModes bool, titleLimit int) string {
+		left := titleStyle.Render("◆ deepseek-tui")
+		if titleLimit > 0 && m.chatTitle != "" {
+			left += helpStyle.Render(" · " + truncateText(m.chatTitle, titleLimit))
+		}
+		if includeModes {
+			var modes []string
+			if m.thinkingEnabled {
+				modes = append(modes, readyStyle.Render("[think]"))
+			} else {
+				modes = append(modes, helpStyle.Render("[think:off]"))
+			}
+			if m.searchEnabled {
+				modes = append(modes, readyStyle.Render("[search]"))
+			} else {
+				modes = append(modes, helpStyle.Render("[search:off]"))
+			}
+			left += " " + strings.Join(modes, " ")
+		}
+		return left
+	}
+
+	titleWidth := max(6, min(40, m.width/2))
+	left := buildLeft(true, titleWidth)
+
+	if m.width > 0 {
+		maxLeft := max(1, m.width-lipgloss.Width(right)-3)
+		if lipgloss.Width(left) > maxLeft {
+			// Recompute available budget for chatTitle while preserving badges.
+			baseNoTitle := lipgloss.Width(buildLeft(true, 0))
+			if avail := maxLeft - baseNoTitle - 3; avail >= 4 {
+				left = buildLeft(true, avail)
+			} else if baseNoTitle <= maxLeft {
+				left = buildLeft(true, 0)
+			} else {
+				// Narrow terminal: drop badges/title so header stays 1 line.
+				left = titleStyle.Render(truncateText("◆ deepseek-tui", maxLeft))
+			}
+		}
+	}
+
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right) - 2
 	if gap < 1 {
 		gap = 1
@@ -504,7 +600,7 @@ func (m *model) authView() string {
 		return helpStyle.Render(label)
 	}
 	selector := renderTab(authMethodPaste, "[ Paste Token ]") + "  " +
-		renderTab(authMethodBrowser, "[ Browser Login ]") + "  " +
+		renderTab(authMethodBrowser, "[ Browser Login (Email/2FA) ]") + "  " +
 		renderTab(authMethodSSO, "[ Google / SSO ]")
 
 	lines := []string{
@@ -518,19 +614,30 @@ func (m *model) authView() string {
 	case authMethodBrowser:
 		if m.authSession == nil {
 			lines = append(lines,
-				helpStyle.Render("Sign in to DeepSeek in your browser — no token copying needed."),
-				helpStyle.Render("Runs locally on your machine."),
+				helpStyle.Render("For DeepSeek email/phone & 2FA sign-in (automated local capture)."),
+				helpStyle.Render("Use [ Google / SSO ] instead if you sign in with Google or Apple."),
 				"",
 				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
 				helpStyle.Render("press enter to open browser (or paste token directly)"),
 			)
 			helpText = "enter open browser · tab switch method · esc/ctrl+c quit"
+		} else if m.authLaunching {
+			lines = append(lines,
+				m.spinner.View()+" "+workingStyle.Render("Opening browser…"),
+				helpStyle.Render("Launching isolated local login window for chat.deepseek.com."),
+			)
+			helpText = "tab switch method · esc cancel · ctrl+c quit"
 		} else {
 			echoHint := "ctrl+r hide input"
 			if m.authInput.EchoMode == textinput.EchoPassword {
 				echoHint = "ctrl+r reveal input"
 			}
-			if m.authSession.HasToken() {
+			if m.authVerifying {
+				lines = append(lines,
+					m.spinner.View()+" "+workingStyle.Render("Verifying code…"),
+				)
+				helpText = "esc cancel · ctrl+c quit"
+			} else if m.authSession.HasToken() {
 				lines = append(lines,
 					readyStyle.Render("Login confirmed — paste the security code from your browser."),
 					helpStyle.Render("Enter the DS-XXXX-XXXX-XXXX code shown on the browser page."),
@@ -544,11 +651,13 @@ func (m *model) authView() string {
 				)
 				helpText = "enter submit code · tab switch method · ctrl+r show/hide · esc cancel · ctrl+c quit"
 			}
-			lines = append(lines,
-				"",
-				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
-				helpStyle.Render(echoHint+" · esc cancel"),
-			)
+			if !m.authVerifying {
+				lines = append(lines,
+					"",
+					lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+					helpStyle.Render(echoHint+" · esc cancel"),
+				)
+			}
 		}
 	case authMethodSSO:
 		if m.authSession == nil {
@@ -560,12 +669,23 @@ func (m *model) authView() string {
 				helpStyle.Render("press enter to open browser (or paste token directly)"),
 			)
 			helpText = "enter open browser · tab switch method · esc/ctrl+c quit"
+		} else if m.authLaunching {
+			lines = append(lines,
+				m.spinner.View()+" "+workingStyle.Render("Opening browser…"),
+				helpStyle.Render("Opening local SSO page: ")+m.authLocalURL,
+			)
+			helpText = "tab switch method · esc cancel · ctrl+c quit"
 		} else {
 			echoHint := "ctrl+r hide input"
 			if m.authInput.EchoMode == textinput.EchoPassword {
 				echoHint = "ctrl+r reveal input"
 			}
-			if m.authSession.HasToken() {
+			if m.authVerifying {
+				lines = append(lines,
+					m.spinner.View()+" "+workingStyle.Render("Verifying code…"),
+				)
+				helpText = "esc cancel · ctrl+c quit"
+			} else if m.authSession.HasToken() {
 				lines = append(lines,
 					readyStyle.Render("Login confirmed — paste the security code from your browser."),
 					helpStyle.Render("Enter the DS-XXXX-XXXX-XXXX code shown on the browser page."),
@@ -579,11 +699,13 @@ func (m *model) authView() string {
 				)
 				helpText = "enter submit code · tab switch method · ctrl+o reopen · esc cancel · ctrl+c quit"
 			}
-			lines = append(lines,
-				"",
-				lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
-				helpStyle.Render(echoHint+" · ctrl+o reopen browser · esc cancel"),
-			)
+			if !m.authVerifying {
+				lines = append(lines,
+					"",
+					lipgloss.NewStyle().Foreground(accentColor).Render("› ")+m.authInput.View(),
+					helpStyle.Render(echoHint+" · ctrl+o reopen browser · esc cancel"),
+				)
+			}
 		}
 	default:
 		echoHint := "ctrl+r reveal token"
@@ -611,91 +733,179 @@ func (m *model) authView() string {
 		Width(panelWidth).
 		Render(strings.Join(lines, "\n"))
 
-	bodyHeight := max(5, m.height-4)
-	body := lipgloss.Place(m.width, bodyHeight, lipgloss.Center, lipgloss.Center, box)
+	header := m.headerView(m.status, false)
 	help := helpStyle.Render(helpText)
+	bodyHeight := max(5, m.height-lipgloss.Height(header)-lipgloss.Height(help))
+	boxH := lipgloss.Height(box)
 
-	return lipgloss.JoinVertical(lipgloss.Left, m.headerView(m.status, false), body, help)
+	content := box
+	if m.width >= 30 && bodyHeight >= boxH+8 {
+		if logo := renderLogo(min(18, m.width-4), min(7, bodyHeight-boxH-1)); logo != "" {
+			if lipgloss.Height(logo)+1+boxH <= bodyHeight {
+				content = lipgloss.JoinVertical(lipgloss.Center, logo, "", box)
+			} else {
+				content = lipgloss.JoinVertical(lipgloss.Center, logo, box)
+			}
+		}
+	}
+
+	body := lipgloss.Place(m.width, bodyHeight, lipgloss.Center, lipgloss.Center, content)
+	return lipgloss.JoinVertical(lipgloss.Left, header, body, help)
+}
+
+func (m *model) recentHelpLine() string {
+	text := "↑/↓ move · enter open · e export · n new · d del · r refresh · esc close"
+	if m.width > 0 {
+		text = truncateText(text, max(1, m.width))
+	}
+	return helpStyle.Render(text)
+}
+
+func (m *model) recentLayout() (bodyHeight, boxWidth, innerWidth, padY, rows int, showTitleBlank, showFooterBlank bool, footer string) {
+	header := m.headerView(m.status, m.sessionsLoading || m.historyLoading || m.deleting)
+	help := m.recentHelpLine()
+	totalH := m.height
+	if totalH <= 0 {
+		totalH = m.viewport.Height + 4
+	}
+	bodyHeight = max(1, totalH-lipgloss.Height(header)-lipgloss.Height(help))
+
+	boxWidth = max(14, min(72, m.width-6))
+	if m.width <= 0 {
+		boxWidth = 64
+	}
+	innerWidth = max(10, boxWidth-4)
+	footer = m.recentFooter(innerWidth)
+	hasFooter := footer != ""
+
+	padY = 1
+	if bodyHeight < 9 {
+		padY = 0
+	}
+	// 2 border lines + 2*padY vertical padding lines + 1 title line
+	chrome := 2 + 2*padY + 1
+	if bodyHeight >= chrome+2 {
+		showTitleBlank = true
+		chrome++
+	}
+	if hasFooter {
+		if bodyHeight >= chrome+3 {
+			showFooterBlank = true
+			chrome += 2
+		} else if bodyHeight >= chrome+2 {
+			chrome++
+		} else {
+			footer = ""
+		}
+	}
+	rows = max(1, bodyHeight-chrome)
+	return bodyHeight, boxWidth, innerWidth, padY, rows, showTitleBlank, showFooterBlank, footer
 }
 
 func (m *model) recentView() string {
 	header := m.headerView(m.status, m.sessionsLoading || m.historyLoading || m.deleting)
-	bodyHeight := max(5, m.viewport.Height+1)
-	body := lipgloss.Place(m.width, bodyHeight, lipgloss.Center, lipgloss.Center, m.recentPanel())
-	help := helpStyle.Render("↑/↓ select · enter open · e export · n new chat · d delete · r refresh · esc close")
+	help := m.recentHelpLine()
+	bodyHeight, boxWidth, innerWidth, padY, rows, showTitleBlank, showFooterBlank, footer := m.recentLayout()
+	panel := m.recentPanelWith(boxWidth, innerWidth, padY, rows, showTitleBlank, showFooterBlank, footer)
+	body := lipgloss.Place(m.width, bodyHeight, lipgloss.Center, lipgloss.Center, panel)
 	return lipgloss.JoinVertical(lipgloss.Left, header, body, help)
 }
 
 func (m *model) recentRows() int {
-	return max(1, max(5, m.viewport.Height+1)-8)
+	_, _, _, _, rows, _, _, _ := m.recentLayout()
+	return rows
 }
 
 func (m *model) recentPanel() string {
-	width := max(14, min(72, m.width-8))
-	lines := make([]string, 0, m.recentRows()+6)
+	_, boxWidth, innerWidth, padY, rows, showTitleBlank, showFooterBlank, footer := m.recentLayout()
+	return m.recentPanelWith(boxWidth, innerWidth, padY, rows, showTitleBlank, showFooterBlank, footer)
+}
 
-	title := truncateText("Recent chats", max(4, width-10))
+func (m *model) recentPanelWith(boxWidth, innerWidth, padY, rows int, showTitleBlank, showFooterBlank bool, footer string) string {
+	lines := make([]string, 0, rows+6)
+
 	count := fmt.Sprintf("%d", len(m.sessions))
-	gap := max(1, width-lipgloss.Width(title)-lipgloss.Width(count))
+	title := truncateText("Recent chats", max(4, innerWidth-lipgloss.Width(count)-1))
+	gap := max(1, innerWidth-lipgloss.Width(title)-lipgloss.Width(count))
 	lines = append(lines, titleStyle.Render(title)+strings.Repeat(" ", gap)+helpStyle.Render(count))
-	lines = append(lines, "")
+	if showTitleBlank {
+		lines = append(lines, "")
+	}
 
 	if len(m.sessions) == 0 {
 		if m.sessionsLoading {
-			lines = append(lines, helpStyle.Render("loading chats…"))
+			lines = append(lines, helpStyle.Render(truncateText("loading chats…", innerWidth)))
 		} else {
-			lines = append(lines, helpStyle.Render("No chats yet."))
+			lines = append(lines, helpStyle.Render(truncateText("No chats yet.", innerWidth)))
 		}
 	} else {
-		rows := m.recentRows()
+		idx := m.sessionIndex
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(m.sessions) {
+			idx = len(m.sessions) - 1
+		}
 		start := 0
-		if m.sessionIndex >= rows {
-			start = m.sessionIndex - rows + 1
+		if idx >= rows {
+			start = idx - rows + 1
 		}
 		end := min(len(m.sessions), start+rows)
 		for i := start; i < end; i++ {
-			lines = append(lines, m.sessionRowView(m.sessions[i], i == m.sessionIndex, width))
+			lines = append(lines, m.sessionRowView(m.sessions[i], i == idx, innerWidth))
 		}
 	}
 
-	if footer := m.recentFooter(); footer != "" {
-		lines = append(lines, "", footer)
+	if footer != "" {
+		if showFooterBlank {
+			lines = append(lines, "")
+		}
+		lines = append(lines, footer)
 	}
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(accentColor).
-		Padding(1, 2).
-		Width(width).
+		Padding(padY, 2).
+		Width(boxWidth).
 		Render(strings.Join(lines, "\n"))
 }
 
-func (m *model) recentFooter() string {
+func (m *model) recentFooter(innerWidth int) string {
 	switch {
 	case m.deleteConfirm:
 		name := "this chat"
 		if len(m.sessions) > 0 {
-			name = "“" + sessionTitle(m.sessions[m.sessionIndex]) + "”"
+			idx := min(max(0, m.sessionIndex), len(m.sessions)-1)
+			name = "“" + sessionTitle(m.sessions[idx]) + "”"
 		}
-		limit := max(12, min(72, m.width-8)-2)
-		return errorStyle.Render("Delete " + truncateText(name, max(8, limit-28)) + "? y confirm · n cancel")
+		prefix := "Delete "
+		suffix := "? y confirm · n cancel"
+		budget := innerWidth - lipgloss.Width(prefix) - lipgloss.Width(suffix)
+		if budget < 4 {
+			return errorStyle.Render(truncateText("Delete chat? y/n", innerWidth))
+		}
+		return errorStyle.Render(prefix + truncateText(name, budget) + suffix)
 	case m.sessionsError != "":
-		return errorStyle.Render(truncateText(m.sessionsError, max(10, min(72, m.width-12))))
+		return errorStyle.Render(truncateText(m.sessionsError, innerWidth))
 	case m.historyLoading:
-		return m.spinner.View() + " opening chat…"
+		spin := m.spinner.View()
+		return spin + truncateText(" opening chat…", max(1, innerWidth-lipgloss.Width(spin)))
 	case m.deleting:
-		return m.spinner.View() + " deleting chat…"
+		spin := m.spinner.View()
+		return spin + truncateText(" deleting chat…", max(1, innerWidth-lipgloss.Width(spin)))
 	case m.sessionsLoading && len(m.sessions) > 0:
-		return m.spinner.View() + " refreshing chats…"
+		spin := m.spinner.View()
+		return spin + truncateText(" refreshing chats…", max(1, innerWidth-lipgloss.Width(spin)))
 	case m.recentNotice != "":
-		return readyStyle.Render(m.recentNotice)
+		return readyStyle.Render(truncateText(m.recentNotice, innerWidth))
 	case m.sessionsHasMore:
-		return helpStyle.Render("l load more")
+		return helpStyle.Render(truncateText("l load more", innerWidth))
 	}
 	return ""
 }
 
-func (m *model) sessionRowView(session SessionInfo, selected bool, width int) string {
+func (m *model) sessionRowView(session SessionInfo, selected bool, innerWidth int) string {
 	prefixPlain := "  "
 	if selected {
 		prefixPlain = "▸ "
@@ -711,29 +921,31 @@ func (m *model) sessionRowView(session SessionInfo, selected bool, width int) st
 		markerStyle = cursorStyle
 	}
 	prefix := prefixPlain + markerStyle.Render(marker) + " "
+	prefixW := lipgloss.Width(prefix)
 
 	title := sessionTitle(session)
 	stamp := ""
-	if width >= 30 {
+	if innerWidth >= 30 {
 		stamp = relativeTime(float64(session.UpdatedAt))
 	}
-	titleWidth := width - lipgloss.Width(prefix) - lipgloss.Width(stamp)
+	maxTitle := innerWidth - prefixW - lipgloss.Width(stamp)
 	if stamp != "" {
-		titleWidth -= 2
+		maxTitle -= 2
 	}
-	title = truncateText(title, max(4, titleWidth))
+	if maxTitle < 4 {
+		stamp = ""
+		maxTitle = max(1, innerWidth-prefixW)
+	}
+	title = truncateText(title, maxTitle)
 	titleStyled := title
 	if selected {
 		titleStyled = lipgloss.NewStyle().Foreground(accentColor).Bold(true).Render(title)
 	}
 
-	gap := width - lipgloss.Width(prefix) - lipgloss.Width(title) - lipgloss.Width(stamp)
-	if gap < 1 {
-		gap = 1
-	}
-	line := prefix + titleStyled + strings.Repeat(" ", gap)
+	line := prefix + titleStyled
 	if stamp != "" {
-		line += helpStyle.Render(stamp)
+		gap := max(1, innerWidth-prefixW-lipgloss.Width(title)-lipgloss.Width(stamp))
+		line += strings.Repeat(" ", gap) + helpStyle.Render(stamp)
 	}
 	return line
 }
@@ -868,7 +1080,7 @@ func (m *model) openRecent() tea.Cmd {
 	m.selectCurrentSession()
 	m.sessionsSeq++
 	seq := m.sessionsSeq
-	return tea.Batch(m.loadSessions(true, seq), m.spinner.Tick)
+	return tea.Batch(m.loadSessions(true, seq), m.ensureSpinnerTick())
 }
 
 func (m *model) selectCurrentSession() {
@@ -925,7 +1137,7 @@ func (m *model) updateRecent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusLevel = statusWorking
 			m.deleteSeq++
 			seq := m.deleteSeq
-			return m, tea.Batch(m.loadDelete(target.ID, seq), m.spinner.Tick)
+			return m, tea.Batch(m.loadDelete(target.ID, seq), m.ensureSpinnerTick())
 		case "n", "esc":
 			m.deleteConfirm = false
 			return m, nil
@@ -974,7 +1186,7 @@ func (m *model) updateRecent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusLevel = statusWorking
 			m.sessionsSeq++
 			seq := m.sessionsSeq
-			return m, tea.Batch(m.loadSessions(true, seq), m.spinner.Tick)
+			return m, tea.Batch(m.loadSessions(true, seq), m.ensureSpinnerTick())
 		}
 	case "l":
 		if m.sessionsHasMore && !m.sessionsLoading && m.sessionsCursor != nil {
@@ -985,7 +1197,7 @@ func (m *model) updateRecent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusLevel = statusWorking
 			m.sessionsSeq++
 			seq := m.sessionsSeq
-			return m, tea.Batch(m.loadSessions(false, seq), m.spinner.Tick)
+			return m, tea.Batch(m.loadSessions(false, seq), m.ensureSpinnerTick())
 		}
 	case "enter":
 		if len(m.sessions) == 0 {
@@ -1004,7 +1216,7 @@ func (m *model) updateRecent(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.statusLevel = statusWorking
 		m.historySeq++
 		seq := m.historySeq
-		return m, tea.Batch(m.loadHistory(selected.ID, seq), m.spinner.Tick)
+		return m, tea.Batch(m.loadHistory(selected.ID, seq), m.ensureSpinnerTick())
 	case "e":
 		if len(m.sessions) > 0 {
 			selected := m.sessions[m.sessionIndex]
@@ -1341,8 +1553,55 @@ func waitForBrowserAuthDone(s *browserAuthSession) tea.Cmd {
 	}
 }
 
+func launchBrowserAuthCmd(s *browserAuthSession, isSSO bool) tea.Cmd {
+	if s == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		var err error
+		if isSSO {
+			err = s.LaunchStandardBrowser()
+		} else {
+			err = s.LaunchBrowser()
+		}
+		return browserAuthLaunchMsg{session: s, isSSO: isSSO, err: err}
+	}
+}
+
+func resolveAuthCmd(s *browserAuthSession, raw string) tea.Cmd {
+	return func() tea.Msg {
+		if s == nil {
+			tok := normalizeToken(raw)
+			if tok == "" {
+				return browserAuthResolvedMsg{err: errors.New("token is empty")}
+			}
+			return browserAuthResolvedMsg{token: tok}
+		}
+		token, matched, err := s.Resolve(raw)
+		if err != nil {
+			return browserAuthResolvedMsg{session: s, matched: matched, err: err}
+		}
+		if matched {
+			return browserAuthResolvedMsg{session: s, token: token, matched: true}
+		}
+		tok := normalizeToken(raw)
+		if tok == "" {
+			return browserAuthResolvedMsg{session: s, err: errors.New("token is empty")}
+		}
+		return browserAuthResolvedMsg{session: s, token: tok}
+	}
+}
+
+func (m *model) ensureSpinnerTick() tea.Cmd {
+	if m.spinnerActive {
+		return nil
+	}
+	m.spinnerActive = true
+	return m.spinner.Tick
+}
+
 func (m *model) authPanelWidth() int {
-	return max(16, min(66, m.width-8))
+	return max(16, min(72, m.width-6))
 }
 
 func (m *model) updateAuthInputWidth() {
@@ -1381,6 +1640,8 @@ func (m *model) closeAuthSession() {
 		m.authSession = nil
 	}
 	m.authLocalURL = ""
+	m.authLaunching = false
+	m.authVerifying = false
 }
 
 func (m *model) setAuthMethod(method string) {
@@ -1440,21 +1701,16 @@ func (m *model) startBrowserAuth() (tea.Model, tea.Cmd) {
 		m.authError = "could not start local login server: " + err.Error()
 		return m, nil
 	}
-	if err := session.LaunchBrowser(); err != nil {
-		m.authError = err.Error()
-		m.configureAuthInput()
-		m.status = "browser login unavailable"
-		m.statusLevel = statusError
-		return m, nil
-	}
 
 	m.authSession = session
+	m.authLaunching = true
+	m.authVerifying = false
 	m.authError = ""
 	m.authInput.SetValue("")
 	m.configureAuthInput()
-	m.status = "waiting for browser sign-in"
+	m.status = "opening browser…"
 	m.statusLevel = statusWorking
-	return m, tea.Batch(textinput.Blink, waitForBrowserAuth(session))
+	return m, tea.Batch(textinput.Blink, launchBrowserAuthCmd(session, false), m.ensureSpinnerTick())
 }
 
 func (m *model) startSSOBrowserAuth() (tea.Model, tea.Cmd) {
@@ -1464,17 +1720,17 @@ func (m *model) startSSOBrowserAuth() (tea.Model, tea.Cmd) {
 		m.authError = "could not start local login server: " + err.Error()
 		return m, nil
 	}
+
 	m.authSession = session
 	m.authLocalURL = session.URL()
+	m.authLaunching = true
+	m.authVerifying = false
 	m.authError = ""
 	m.authInput.SetValue("")
-	if err := session.LaunchStandardBrowser(); err != nil {
-		m.authError = "could not open browser automatically — open " + session.URL() + " manually"
-	}
 	m.configureAuthInput()
-	m.status = "waiting for browser sign-in"
+	m.status = "opening browser…"
 	m.statusLevel = statusWorking
-	return m, tea.Batch(textinput.Blink, waitForBrowserAuth(session))
+	return m, tea.Batch(textinput.Blink, launchBrowserAuthCmd(session, true), m.ensureSpinnerTick())
 }
 
 // beginAuth switches the TUI into token entry, used on first run and ctrl+t.
@@ -1542,6 +1798,9 @@ func (m *model) updateAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "enter":
+		if m.authLaunching || m.authVerifying {
+			return m, nil
+		}
 		if m.authSession == nil && strings.TrimSpace(m.authInput.Value()) == "" {
 			if m.authMethod == authMethodBrowser {
 				return m.startBrowserAuth()
@@ -1566,6 +1825,9 @@ func (m *model) updateAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) submitAuth() (tea.Model, tea.Cmd) {
+	if m.authLaunching || m.authVerifying {
+		return m, nil
+	}
 	raw := strings.TrimSpace(m.authInput.Value())
 
 	if m.authSession != nil {
@@ -1585,18 +1847,11 @@ func (m *model) submitAuth() (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		token, matched, err := m.authSession.Resolve(raw)
-		if err != nil {
-			if errors.Is(err, errBrowserAuthExpired) {
-				m.closeAuthSession()
-				m.configureAuthInput()
-			}
-			m.authError = err.Error()
-			return m, nil
-		}
-		if matched {
-			return m.completeAuth(token)
-		}
+		m.authVerifying = true
+		m.authError = ""
+		m.status = "verifying code…"
+		m.statusLevel = statusWorking
+		return m, tea.Batch(resolveAuthCmd(m.authSession, raw), m.ensureSpinnerTick())
 	}
 
 	token := normalizeToken(raw)
@@ -1733,9 +1988,33 @@ func (m *model) renderChat(scrollToBottom bool) {
 
 	var b strings.Builder
 	if len(m.messages) == 0 {
-		b.WriteString(helpStyle.Render("DeepSeek chat in your terminal."))
-		b.WriteString("\n")
-		b.WriteString(helpStyle.Render("Type a message or /file <path> <prompt> and press enter."))
+		if m.viewport.Height >= 10 && width >= 28 {
+			titleLine := titleStyle.Render(truncateText("◆ deepseek-tui", width))
+			subLine := helpStyle.Render(wrapText("DeepSeek chat in your terminal.", width))
+			hintLine := helpStyle.Render(wrapText("Type a message or /file <path> <prompt> and press enter.", width))
+			textBlock := lipgloss.JoinVertical(lipgloss.Center, titleLine, subLine, hintLine)
+
+			maxCols := 24
+			if width < 36 {
+				maxCols = max(8, width*24/36)
+			}
+			maxRows := 9
+			if m.viewport.Height < 15 {
+				maxRows = max(4, m.viewport.Height*9/15)
+			}
+			availRows := m.viewport.Height - lipgloss.Height(textBlock) - 1
+			maxRows = min(maxRows, availRows)
+
+			content := textBlock
+			if logo := renderLogo(maxCols, maxRows); logo != "" {
+				content = lipgloss.JoinVertical(lipgloss.Center, logo, "", textBlock)
+			}
+			b.WriteString(lipgloss.Place(width, m.viewport.Height, lipgloss.Center, lipgloss.Center, content))
+		} else {
+			b.WriteString(helpStyle.Render("DeepSeek chat in your terminal."))
+			b.WriteString("\n")
+			b.WriteString(helpStyle.Render("Type a message or /file <path> <prompt> and press enter."))
+		}
 	}
 
 	for i := range m.messages {
